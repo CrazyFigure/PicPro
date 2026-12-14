@@ -8,6 +8,11 @@ use super::{BackgroundModel, TOLERANCE_SPAN};
 /// 用四对相反方向检查细线，同时在这八个方向寻找邻近的实心前景。
 const AXES: [(i32, i32); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
 
+/// 底色的通道差过小时，色相对噪声过于敏感，只使用常规羽化。
+const MIN_CHROMA: f32 = 50.0;
+/// 低于该色差视为中性或 JPEG 底噪，阻止沿实心头发向内传播。
+const MIN_TINT: i16 = 9;
+
 /// 实心发色不可见时的中性深色参照，仅用于检查细线的混色方向与覆盖率。
 const DARK_HAIR: [u8; 4] = [28, 28, 28, 255];
 
@@ -82,10 +87,24 @@ impl Matte<'_> {
         }
         // 交叉发丝也可能形成 2×2 交点。种子必须贴着明确主体，且附近存在
         // 完整的 3×3 同色内部。仅对接缝做检查，不缓存整件衣服的像素坐标。
+        let (hi, lo) = self.chroma_channels();
         let stable_core = |i: usize| {
             let (x, y) = ((i % w) as i32, (i / w) as i32);
-            (-1..=1).all(|dy| {
-                (-1..=1).all(|dx| {
+            // 细发叠在彩底上也会形成小片近色区。混色方向与深色发丝一致时，
+            // 必须看到更完整的稳定内区才判为饰物，避免把发丝间的原底色锁住。
+            let p = self.image.get_pixel(x as u32, y as u32).0;
+            let (a, error) = self.project(p, DARK_HAIR);
+            let ambiguous = self.model.color[hi] - self.model.color[lo] >= MIN_CHROMA
+                && a > 0.0
+                && error < 18.0;
+            // 混色区需要 5×5 支持；纯色小发夹仍可用原来的 3×3 范围。
+            let radius = if ambiguous && !self.uniform_square(x - 1, y - 1, p, 2) {
+                2
+            } else {
+                1
+            };
+            (-radius..=radius).all(|dy| {
+                (-radius..=radius).all(|dx| {
                     self.index(x + dx, y + dy).is_some_and(|j| {
                         candidate[j]
                             && self.diff[j] as f32 >= floor
@@ -118,21 +137,51 @@ impl Matte<'_> {
         protected
     }
 
-    /// JPEG 色度扩散或缩小重采样会让蓝边的亮度和色度不再符合同一个混合比例。
-    /// 只有底色、深色头发和过渡像素三者相邻时，才用亮度估算覆盖率并借用发色。
-    pub(super) fn hair_fringe(
-        &self,
-        i: usize,
-        background: &[bool],
-        alpha: f32,
-    ) -> Option<(f32, [u8; 4])> {
+    /// 彩色底下的密集发丝会形成比羽化宽得多的混色区。沿底色色偏连续的像素
+    /// 向内探索，遇到实色前景或受保护的发饰、衣物即停，不改变背景连通域。
+    pub(super) fn extend_band(&self, band: &mut [bool], background: &[bool], protected: &[bool]) {
         let bg = self.model.color;
-        let w = self.image.width() as usize;
-        let (x, y) = ((i % w) as i32, (i / w) as i32);
-        let p = self.image.get_pixel(x as u32, y as u32).0;
-        // 先检查色偏是否沿原底色方向。无彩色底、近似实色和色相明显不同的像素跳过。
-        let mut hi = 0;
-        let mut lo = 0;
+        let (hi, lo) = self.chroma_channels();
+        if bg[hi] - bg[lo] < MIN_CHROMA {
+            return;
+        }
+        let raw = self.image.as_raw();
+        let mixed = |i: usize| {
+            let tint = raw[i * 4 + hi] as i16 - raw[i * 4 + lo] as i16;
+            raw[i * 4 + 3] == 255 && tint >= MIN_TINT && tint as f32 <= bg[hi] - bg[lo] + 10.0
+        };
+        let mut queue = VecDeque::new();
+        for (i, &edge) in band.iter().enumerate() {
+            if edge && mixed(i) {
+                queue.push_back(i);
+            }
+        }
+        // 根据分辨率限制搜索深度，预览和原图都覆盖同一比例的发梢。
+        for _ in 0..self.reach() {
+            if queue.is_empty() {
+                break;
+            }
+            for _ in 0..queue.len() {
+                let i = queue.pop_front().unwrap();
+                for j in self.adjacent(i) {
+                    if !band[j] && !background[j] && !protected[j] && mixed(j) {
+                        band[j] = true;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 上限约为长边的 2%，小图至少取 6 像素，大图最多查 64 像素。
+    fn reach(&self) -> i32 {
+        (self.image.width().max(self.image.height()) / 45).clamp(6, 64) as i32
+    }
+
+    /// 取底色最强和最弱的通道，用色差排除单纯的亮度变化。
+    fn chroma_channels(&self) -> (usize, usize) {
+        let bg = self.model.color;
+        let (mut hi, mut lo) = (0, 0);
         for c in 1..3 {
             if bg[c] > bg[hi] {
                 hi = c;
@@ -141,64 +190,122 @@ impl Matte<'_> {
                 lo = c;
             }
         }
+        (hi, lo)
+    }
+
+    /// 对仍带有底色色偏的边缘，沿多个方向找实心前景。校验观察色能否由
+    /// 前景和原底色混合得到，避免仅凭颜色相近就去掉衣服或饰品。
+    pub(super) fn recover_fringe(
+        &self,
+        i: usize,
+        background: &[bool],
+        alpha: f32,
+    ) -> Option<(f32, [u8; 4])> {
+        let bg = self.model.color;
+        let (hi, lo) = self.chroma_channels();
         let span = bg[hi] - bg[lo];
-        if span < 50.0 || p[3] != 255 {
-            return None;
-        }
-        // 正常反解后底色方向的通道差很小，保留原有混色和发色细节。
+        let w = self.image.width() as usize;
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        let p = self.image.get_pixel(x as u32, y as u32).0;
         let tint = p[hi] as f32 - p[lo] as f32;
-        if (tint - (1.0 - alpha) * span).abs() <= 10.0 {
+        if span < MIN_CHROMA
+            || p[3] != 255
+            || tint < MIN_TINT as f32
+            || tint > span + 10.0
+            || (tint - (1.0 - alpha) * span).abs() <= 8.0
+        {
             return None;
         }
-        let spill = tint / span;
-        if !(0.06..1.03).contains(&spill) {
-            return None;
-        }
-        for c in 0..3 {
-            let residual = p[c] as f32 - p[lo] as f32 - spill * (bg[c] - bg[lo]);
-            if residual.abs() > 18.0 {
-                return None;
-            }
-        }
-        // 沿轮廓法向的两端分别找连通底色和低饱和深色实心发根。
-        // 避免把孤立于头发内部的蓝色发饰当作残边。
+        // 深色发丝会叠加、交叉。以亮度估算发量，色度用于校验是否属于同一底色。
         let luma = |rgb: [f32; 3]| rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114;
         let brightness = |v: [u8; 4]| luma([v[0] as f32, v[1] as f32, v[2] as f32]);
+        let spill = tint / span;
+        let hair = (0..3)
+            .all(|c| (p[c] as f32 - p[lo] as f32 - spill * (bg[c] - bg[lo])).abs() <= 22.0)
+            && (brightness(p) - spill * luma(bg)) < 58.0;
+        // 连续的实色面可能是蓝色发夹或衣物，不能当作半透明细丝反解。
+        if alpha == 1.0 && self.flat_patch(i, p, 5) {
+            return None;
+        }
+        let mut best = None;
+        let mut score = f32::MAX;
         for (dx, dy) in AXES {
             for sign in [-1, 1] {
-                let (dx, dy) = (sign * dx, sign * dy);
-                if !(1..=2).any(|r| {
-                    self.index(x + dx * r, y + dy * r)
-                        .is_some_and(|j| background[j])
-                }) {
-                    continue;
-                }
-                for r in 1..=3 {
-                    let Some(j) = self.index(x - dx * r, y - dy * r) else {
+                for r in 1..=self.reach() {
+                    // 更远的参考色即便完全匹配，也不会优于当前候选。
+                    if r as f32 * 0.3 >= score {
+                        break;
+                    }
+                    let Some(j) = self.index(x + sign * dx * r, y + sign * dy * r) else {
                         break;
                     };
+                    if background[j] {
+                        break;
+                    }
                     let q = self.image.get_pixel((j % w) as u32, (j / w) as u32).0;
+                    if q[3] != 255 {
+                        break;
+                    }
                     let max = q[0].max(q[1]).max(q[2]);
-                    if background[j]
-                        || q[3] != 255
-                        || max > 75
-                        || max - q[0].min(q[1]).min(q[2]) > 12
-                    {
-                        continue;
+                    if hair && max <= 75 && max - q[0].min(q[1]).min(q[2]) <= 12 {
+                        let contrast = luma(bg) - brightness(q);
+                        if contrast > 55.0 {
+                            let a = ((luma(bg) - brightness(p)) / contrast).clamp(0.0, 1.0);
+                            if (a + spill - 1.0).abs() < 0.38 {
+                                let cost = r as f32 + (a + spill - 1.0).abs() * 24.0;
+                                if cost < score {
+                                    best = Some((a, q));
+                                    score = cost;
+                                }
+                            }
+                        }
+                        break;
                     }
-                    let contrast = luma(bg) - brightness(q);
-                    if contrast < 55.0 {
-                        continue;
-                    }
-                    let a = (luma(bg) - brightness(p)) / contrast;
-                    // 色度与亮度都必须支持局部混色，不能仅因像素偏蓝就去色。
-                    if (0.05..=1.1).contains(&a) && (a + spill - 1.0).abs() < 0.38 {
-                        return Some((a.min(1.0), q));
+                    // 肤色等非中性前景用三通道投影恢复，限制反向色差和拟合误差。
+                    if q[lo] as i16 - q[hi] as i16 > 18 {
+                        let (a, error) = self.project(p, q);
+                        let cost = error + r as f32 * 0.3;
+                        if error < 20.0 && cost < score {
+                            best = Some((a, q));
+                            score = cost;
+                        }
+                        break;
                     }
                 }
             }
         }
-        None
+        // 稀疏飞发可能在所有方向上都只能采到底色。严格符合深色混色模型
+        // 时复用细丝参照，保留它本身的深浅，不能直接置为目标色。
+        if best.is_none() && hair {
+            let (a, error) = self.project(p, DARK_HAIR);
+            if error < 14.0 && a < 0.95 {
+                return Some((a, DARK_HAIR));
+            }
+        }
+        best
+    }
+
+    /// 在四个方向上检查是否有与当前像素同色的实心区域，包含色块的边角。
+    fn flat_patch(&self, i: usize, p: [u8; 4], tolerance: u8) -> bool {
+        let w = self.image.width() as usize;
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        [x - 2, x].into_iter().any(|left| {
+            [y - 2, y]
+                .into_iter()
+                .any(|top| self.uniform_square(left, top, p, tolerance))
+        })
+    }
+
+    /// 用完整的 3×3 色块作实色证据；越界部分不外推。
+    fn uniform_square(&self, x: i32, y: i32, p: [u8; 4], tolerance: u8) -> bool {
+        (0..3).all(|dy| {
+            (0..3).all(|dx| {
+                self.index(x + dx, y + dy).is_some_and(|j| {
+                    let q = &self.image.as_raw()[j * 4..j * 4 + 3];
+                    (0..3).all(|c| p[c].abs_diff(q[c]) <= tolerance)
+                })
+            })
+        })
     }
 
     /// 两侧都迅速回到底色，说明可能是没有实心内核的单根发丝。

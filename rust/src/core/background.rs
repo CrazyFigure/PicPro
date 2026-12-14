@@ -459,6 +459,10 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
             }
         }
 
+        if opts.decontaminate && feather > 0 && edge_r == 0 {
+            matte.extend_band(&mut inner, &bg_orig, &protected);
+        }
+
         // 平滑需要复制透明度缓冲，先释放全图掩膜，避免大图预览和导出占用叠加。
         drop((outer, bg_mask, protected));
         if feather > 0 && opts.smooth_alpha {
@@ -509,9 +513,9 @@ fn composite(
     // 直接计算预乘色 a·F = I - (1-a)·Bg，避免对极淡发丝做小数除法，
     // 也无需人为抬高 alpha。原图自身的透明度只参与最终合成。
     for (i, (dst, px)) in out.pixels_mut().zip(src.pixels()).enumerate() {
-        // 原底色已扩散进发梢时，混色通道各自反解会留下色斑，使用相邻实心发色代替。
+        // 原底色扩散到发梢、脸颊等边界时，用实心前景校正残余色偏。
         if refine && (inner[i] || (background[i] && alpha[i] > 0.0 && alpha[i] < 1.0)) {
-            if let Some((a, hair)) = matte.hair_fringe(i, background, alpha[i]) {
+            if let Some((a, hair)) = matte.recover_fringe(i, background, alpha[i]) {
                 alpha[i] = a;
                 for c in 0..3 {
                     dst[c] = (a * hair[c] as f32 + (1.0 - a) * target[c] as f32).round() as u8;
@@ -807,6 +811,79 @@ mod tests {
         .unwrap();
         let raw = plain.image.first().get_pixel(145, 50);
         assert!(raw[2] > raw[0] + 20);
+    }
+
+    #[test]
+    fn 密集发丝沿混色区去蓝且不穿透实心头发() {
+        // 8 像素宽、深浅交错的混色带，明显宽于预览 1px 和成品 2px 的羽化范围。
+        let mut img = RgbaImage::from_pixel(100, 480, Rgba([74, 174, 249, 255]));
+        let hair = Rgba([23, 22, 21, 255]);
+        let band = [
+            [64, 150, 214],
+            [36, 84, 126],
+            [45, 99, 143],
+            [65, 139, 198],
+            [31, 64, 93],
+            [33, 62, 86],
+            [27, 43, 60],
+            [16, 23, 27],
+        ];
+        for x in 20..80 {
+            for y in 35..150 {
+                img.put_pixel(x, y, hair);
+            }
+            for (k, &[r, g, b]) in band.iter().enumerate() {
+                img.put_pixel(x, 35 + k as u32, Rgba([r, g, b, 255]));
+            }
+        }
+        // 与过渡带同色的内部细饰物，隔着实心头发，不允许向内去色。
+        let clip = Rgba([31, 64, 93, 255]);
+        img.put_pixel(50, 45, clip);
+        let input = RasterImage::from_image(img);
+        for feather_px in [1, 2] {
+            let opts = BackgroundOptions {
+                target_color: [255; 3],
+                feather_px,
+                ..Default::default()
+            };
+            let out = replace_background(&input, &opts).unwrap();
+            let px = out.image.first();
+            for y in 36..42 {
+                let p = px.get_pixel(50, y);
+                assert!(
+                    p[2].abs_diff(p[0]) < 16,
+                    "羽化 {feather_px} 高度 {y} 残色 {p:?}"
+                );
+            }
+            assert!(px.get_pixel(50, 38)[0] > px.get_pixel(50, 39)[0] + 60);
+            assert_eq!(*px.get_pixel(50, 43), hair);
+            assert_eq!(*px.get_pixel(50, 45), clip);
+        }
+    }
+
+    #[test]
+    fn 肤色渐变边缘使用邻近肤色还原() {
+        let mut img = RgbaImage::from_pixel(60, 80, Rgba([74, 174, 249, 255]));
+        for y in 15..65 {
+            for x in 10..40 {
+                let rgb = match x {
+                    39 => [81, 167, 234],
+                    38 => [90, 158, 212],
+                    37 => [104, 137, 170],
+                    36 => [116, 129, 146],
+                    _ => [139, 117, 103],
+                };
+                img.put_pixel(x, y, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            }
+        }
+        let out = set_background_color(&RasterImage::from_image(img), [255; 3]).unwrap();
+        let px = out.image.first();
+        let edge = px.get_pixel(36, 40);
+        assert!(
+            edge[0] >= edge[2] && edge[0] < 210,
+            "脸侧不可泛蓝或被挖空 {edge:?}"
+        );
+        assert_eq!(px.get_pixel(35, 40).0, [139, 117, 103, 255]);
     }
 
     #[test]
