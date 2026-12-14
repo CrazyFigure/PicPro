@@ -245,7 +245,7 @@ fn compute_diff(img: &RgbaImage, model: &BackgroundModel) -> Vec<u8> {
 ///
 /// 采用 **4 邻域**而不是 8 邻域：8 邻域会沿对角缝隙渗入发丝内部，
 /// 导致发丝被过度侵蚀；4 邻域更保守，能保住细结构。
-fn flood_fill_background(matte: &Matte<'_>, feather: u32) -> Vec<bool> {
+fn flood_fill_background(matte: &Matte<'_>, feather: u32, protected: &[bool]) -> Vec<bool> {
     let (w, h) = matte.image.dimensions();
     let diff = matte.diff;
     let threshold = matte.threshold.round() as u8;
@@ -255,7 +255,7 @@ fn flood_fill_background(matte: &Matte<'_>, feather: u32) -> Vec<bool> {
 
     // 种子：四条边上所有满足阈值的像素
     let push = |idx: u32, mask: &mut Vec<bool>, queue: &mut VecDeque<u32>| {
-        if !mask[idx as usize] && diff[idx as usize] <= threshold {
+        if !mask[idx as usize] && !protected[idx as usize] && diff[idx as usize] <= threshold {
             mask[idx as usize] = true;
             queue.push_back(idx);
         }
@@ -290,7 +290,7 @@ fn flood_fill_background(matte: &Matte<'_>, feather: u32) -> Vec<bool> {
             for step in 0..steps {
                 next = next.wrapping_add_signed(stride);
                 let j = next as usize;
-                if mask[j] {
+                if mask[j] || protected[j] {
                     break;
                 }
                 if diff[j] <= threshold {
@@ -416,7 +416,9 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
             model: &model,
             threshold: tol_px,
         };
-        let bg_orig = flood_fill_background(&matte, opts.feather_px);
+        // 同时约束边界种子和扩散路径，防止相近底色的衣服从下边缘被灌入。
+        let protected = matte.solid_regions();
+        let bg_orig = flood_fill_background(&matte, opts.feather_px, &protected);
 
         // 边缘收放（几何）：正值收缩前景 => 膨胀背景掩膜；负值扩张前景 => 腐蚀背景掩膜。
         let bg_mask = if edge_r == 0 {
@@ -430,13 +432,15 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
         // 用内外两侧的过渡带找回被硬阈值吞掉的淡发丝。手动收放时尊重用户
         // 平移过的边界，避免把刚收缩的背景又自动补回，或冲掉扩张部分。
         let feather = opts.feather_px;
-        let inner = dilate(&bg_mask, w, h, feather);
+        let mut inner = dilate(&bg_mask, w, h, feather);
         let outer = (feather > 0 && edge_r == 0).then(|| erode(&bg_mask, w, h, feather));
         let floor = matte.noise_floor();
         let n = diff.len();
         let mut alpha = vec![1.0f32; n];
         let mut bg_count = 0usize;
         for i in 0..n {
+            // 收窄到真正参与混色的前景边带，后面去色也遵守同一保护范围。
+            inner[i] = inner[i] && !bg_mask[i] && !bg_orig[i] && !protected[i] && diff[i] > strict;
             if bg_mask[i] {
                 bg_count += 1;
                 alpha[i] = 0.0;
@@ -449,20 +453,20 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
                         }
                     }
                 }
-            } else if inner[i] && !bg_orig[i] && diff[i] > strict {
+            } else if inner[i] {
                 // 被前景包围的同色区域保持实心，不能仅凭颜色挖空衣领。
                 alpha[i] = matte.coverage(i, matte.thin_line(i, &bg_orig));
             }
         }
 
         // 平滑需要复制透明度缓冲，先释放全图掩膜，避免大图预览和导出占用叠加。
-        drop((outer, inner, bg_mask, bg_orig, diff));
+        drop((outer, bg_mask, protected));
         if feather > 0 && opts.smooth_alpha {
             smooth_alpha_band(&mut alpha, w, h);
         }
-        // 报告按平滑后的实际过渡像素统计，背景占比仍反映连通域与收放结果。
+        let out = composite(&matte, &mut alpha, &inner, &bg_orig, opts);
+        // 报告按平滑和去色后的实际过渡像素统计，背景占比仍反映连通域与收放结果。
         let feather_count = alpha.iter().filter(|&&a| a > 0.0 && a < 1.0).count();
-        let out = composite(&f.pixels, &alpha, &model, opts);
 
         frames.push(Frame {
             pixels: out,
@@ -489,18 +493,34 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
 /// 该修正只在 `0 < a < 1` 的半透明像素上生效——完全不透明的像素本身
 /// 已不含背景成分，强行修正只会引入误差。
 fn composite(
-    src: &RgbaImage,
-    alpha: &[f32],
-    model: &BackgroundModel,
+    matte: &Matte<'_>,
+    alpha: &mut [f32],
+    inner: &[bool],
+    background: &[bool],
     opts: &BackgroundOptions,
 ) -> RgbaImage {
+    let src = matte.image;
     let (w, h) = (src.width(), src.height());
     let mut out = RgbaImage::new(w, h);
     let target = opts.target_color;
-    let bgc = model.color;
+    let bgc = matte.model.color;
+    // 换到与原底色相同的颜色时无需重新推断发色；显式扩张收回的实心像素也应保留。
+    let refine = opts.decontaminate && (0..3).any(|c| (bgc[c] - target[c] as f32).abs() > 1.0);
     // 直接计算预乘色 a·F = I - (1-a)·Bg，避免对极淡发丝做小数除法，
     // 也无需人为抬高 alpha。原图自身的透明度只参与最终合成。
-    for ((dst, px), &a) in out.pixels_mut().zip(src.pixels()).zip(alpha) {
+    for (i, (dst, px)) in out.pixels_mut().zip(src.pixels()).enumerate() {
+        // 原底色已扩散进发梢时，混色通道各自反解会留下色斑，使用相邻实心发色代替。
+        if refine && (inner[i] || (background[i] && alpha[i] > 0.0 && alpha[i] < 1.0)) {
+            if let Some((a, hair)) = matte.hair_fringe(i, background, alpha[i]) {
+                alpha[i] = a;
+                for c in 0..3 {
+                    dst[c] = (a * hair[c] as f32 + (1.0 - a) * target[c] as f32).round() as u8;
+                }
+                dst[3] = 255;
+                continue;
+            }
+        }
+        let a = alpha[i];
         let p = px.0;
         let opacity = if opts.preserve_original_alpha {
             p[3] as f32 / 255.0
@@ -749,6 +769,85 @@ mod tests {
         .unwrap();
         assert_eq!(hard.image.first().get_pixel(19, 20).0, [255; 4]);
         assert_eq!(hard.report.feathered_ratio, 0.0);
+    }
+
+    #[test]
+    fn 蓝底压缩后发梢消色且不改内部蓝色发饰() {
+        // 一寸照片缩图后，饱和蓝底的色度可能扩散到亮度已经接近黑发的像素。
+        let mut img = RgbaImage::from_pixel(295, 413, Rgba([74, 174, 249, 255]));
+        let hair = Rgba([26, 24, 22, 255]);
+        let blue = Rgba([3, 43, 78, 255]);
+        for y in 50..200 {
+            for x in 70..225 {
+                img.put_pixel(x, y, hair);
+            }
+        }
+        img.put_pixel(145, 50, blue);
+        img.put_pixel(145, 65, blue);
+        let input = RasterImage::from_image(img);
+        let out = set_background_color(&input, [255; 3]).unwrap();
+        let result = out.image.first();
+        let tip = result.get_pixel(145, 50);
+        assert!(
+            tip[2].abs_diff(tip[0]) <= 6 && tip[2] < 80,
+            "发梢残色或被挖空 {tip:?}"
+        );
+        assert_eq!(*result.get_pixel(145, 65), blue);
+        assert_eq!(*result.get_pixel(145, 51), hair);
+        assert_eq!(*result.get_pixel(145, 49), Rgba([255; 4]));
+        // 关闭消除白边时不进行额外的发色反推。
+        let plain = replace_background(
+            &input,
+            &BackgroundOptions {
+                target_color: [255; 3],
+                decontaminate: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let raw = plain.image.first().get_pixel(145, 50);
+        assert!(raw[2] > raw[0] + 20);
+    }
+
+    #[test]
+    fn 近色发夹与贴边衣服不被当成背景() {
+        for (bg, clip, shirt, target) in [
+            ([74, 174, 249], [92, 171, 230], [89, 153, 230], [255; 3]),
+            ([255; 3], [242, 238, 232], [234, 236, 242], [67, 142, 219]),
+        ] {
+            let opaque = |c: [u8; 3]| Rgba([c[0], c[1], c[2], 255]);
+            let mut img = RgbaImage::from_pixel(64, 80, opaque(bg));
+            for y in 20..60 {
+                for x in 20..44 {
+                    img.put_pixel(x, y, opaque([26, 24, 22]));
+                }
+            }
+            // 发夹伸出头部，衣服接触画面左右和下边界，颜色都在原硬阈值内。
+            for y in 16..24 {
+                for x in 25..35 {
+                    img.put_pixel(x, y, opaque(clip));
+                }
+            }
+            for y in 60..80 {
+                for x in 0..64 {
+                    img.put_pixel(x, y, opaque(shirt));
+                }
+            }
+            // 同色的独立小噪点不能因此被恢复为一块实色。
+            img.put_pixel(5, 5, opaque(clip));
+            let out = set_background_color(&RasterImage::from_image(img), target).unwrap();
+            let px = out.image.first();
+            for (x, y) in [(25, 16), (30, 18), (34, 23)] {
+                assert_eq!(*px.get_pixel(x, y), opaque(clip));
+            }
+            for (x, y) in [(0, 60), (31, 60), (63, 79)] {
+                assert_eq!(*px.get_pixel(x, y), opaque(shirt));
+            }
+            for (x, y) in [(24, 16), (0, 59), (63, 59)] {
+                assert_eq!(*px.get_pixel(x, y), opaque(target));
+            }
+            assert_ne!(*px.get_pixel(5, 5), opaque(clip));
+        }
     }
 
     #[test]
