@@ -156,7 +156,7 @@ Web 版的全部处理都在浏览器内完成，服务器只托管静态文件�
 
 ```bash
 # 固定版本（推荐用于生产）
-docker pull crazyfigure/picpro:0.2.0
+docker pull crazyfigure/picpro:0.3.0
 
 # 最新正式版
 docker pull crazyfigure/picpro:latest
@@ -170,7 +170,7 @@ docker pull crazyfigure/picpro:edge
 运行：
 
 ```bash
-docker run -d --name picpro -p 8080:80 --restart unless-stopped crazyfigure/picpro:0.2.0
+docker run -d --name picpro -p 8080:80 --restart unless-stopped crazyfigure/picpro:0.3.0
 ```
 
 或用编排文件（免构建，可直接粘贴到 1Panel 的「容器 → 编排」）：
