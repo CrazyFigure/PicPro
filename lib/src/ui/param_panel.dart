@@ -364,8 +364,7 @@ class _BackgroundSection extends StatelessWidget {
               const SizedBox(height: 4),
               LabeledSlider(
                 label: '判定阈值',
-                tooltip: '越大越宽松：更多"接近背景色"的边缘像素会被判成背景，'
-                    '轮廓整体向内收；背景偏亮/偏暗时适当提高',
+                tooltip: '发丝消失时调低，背景有残留时调高',
                 value: s.tolerance,
                 min: 0.03,
                 max: 0.30,
@@ -378,8 +377,7 @@ class _BackgroundSection extends StatelessWidget {
               ),
               LabeledSlider(
                 label: '边缘羽化',
-                tooltip: '软边过渡带的宽度（像素）。越大发丝越柔和，'
-                    '越小边缘越利落；与"判定阈值"无关，只影响柔化范围',
+                tooltip: '控制发丝细化范围。建议从 2px 开始，设为 0 只保留硬边',
                 value: s.featherPx.toDouble(),
                 min: 0,
                 max: 8,
@@ -397,7 +395,8 @@ class _BackgroundSection extends StatelessWidget {
                 value: s.edgeOffset,
                 min: -1,
                 max: 1,
-                divisions: 20,
+                // 内核最多平移 6 像素，每档对应成品上的 1 像素。
+                divisions: 12,
                 valueLabel: _edgeOffsetLabel(s.edgeOffset),
                 onChanged: (v) {
                   s.edgeOffset = v;
@@ -406,7 +405,7 @@ class _BackgroundSection extends StatelessWidget {
               ),
               ToggleRow(
                 label: '消除白边',
-                detail: '按原背景色反解前景，去除发丝边缘的发白轮廓',
+                detail: '减少发丝间的原底色残留，可在预览中滚轮或双指放大检查',
                 value: s.decontaminate,
                 onChanged: (v) {
                   s.decontaminate = v;
@@ -425,11 +424,12 @@ class _BackgroundSection extends StatelessWidget {
     );
   }
 
-  /// 把 -1~1 的无量纲取值翻译成用户能理解的方向词。
+  /// 与内核按最接近的整数像素收放的规则一致。
   static String _edgeOffsetLabel(double v) {
-    if (v.abs() < 0.025) return '0 不变';
+    final pixels = (v.abs() * 6).round();
+    if (pixels == 0) return '0 不变';
     final dir = v > 0 ? '收缩' : '扩张';
-    return '${v.abs().toStringAsFixed(2)} $dir';
+    return '$dir ${pixels}px';
   }
 }
 

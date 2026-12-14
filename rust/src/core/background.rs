@@ -1,7 +1,7 @@
 //! 背景识别与换色。
 //!
 //! 纯算法实现（无机器学习模型），针对**均匀背景**的证件照、产品图。
-//! 完整流程分五步，每一步都解决一个具体问题：
+//! 完整流程分六步，每一步都解决一个具体问题：
 //!
 //! 1. **背景建模**：只采样上边与左右两侧上方区域，并对样本做离群剔除。
 //!    不能采样下边缘——人像照的肩部常压住下边缘，混入会污染背景估计。
@@ -10,10 +10,8 @@
 //!    而衬衫被深色西装包围、不与画面边界连通，因此不会被填充到。
 //! 3. **边缘收放**：对背景掩膜做**几何**膨胀/腐蚀，把前景边界整体平移若干像素。
 //!    正值膨胀背景即收缩前景（可去掉一圈背景残留与白边），负值反之。
-//! 4. **软边过渡**：对紧邻背景边界的一圈像素按颜色距离给出 0~1 的 alpha，
-//!    而不是硬边，让发丝有自然的半透明过渡。过渡带的**几何宽度**由
-//!    `feather_px` 决定，带内 alpha 的**颜色判据**由 `tolerance` 决定——
-//!    两者解耦，因此界面上两个参数各自都能产生明确、可预期的效果。
+//! 4. **软边过渡**：在轮廓两侧参考邻近的前景色与估计底色，按混色比例恢复发丝。
+//!    仅对透明度相似的邻居做平滑，避免抹掉单像素细线。
 //! 5. **白底去污染**：半透明像素里混有原背景色，直接合成会在新底色上留下
 //!    发白的轮廓。利用 `I = a·F + (1-a)·Bg` 反解出前景真实颜色
 //!    `F = (I - (1-a)·Bg) / a`，从根本上消除白边。
@@ -22,7 +20,11 @@
 //! 能力边界：背景若本身存在强渐变或复杂纹理，全局颜色模型会失效，
 //! 此时应改用云端 AI 抠图（内核已预留接口）。这一限制在界面上需要明确提示。
 
+mod matte;
+
 use std::collections::VecDeque;
+
+use matte::{smooth_alpha_band, Matte};
 
 use image::{Rgba, RgbaImage};
 
@@ -40,8 +42,7 @@ pub struct BackgroundOptions {
     /// 「多接近才算背景」的颜色判据。取值越大，边缘处越多的半透明像素
     /// 会被归为背景，观感上是把轮廓向内收了一圈。
     pub tolerance: f32,
-    /// 软边过渡带的**几何宽度**（像素）。只影响边界外侧多宽的一圈参与柔化，
-    /// 不影响带内像素被判为前景还是背景（那由 `tolerance` 决定）。
+    /// 软边过渡带的几何宽度（像素），0 表示只使用硬掩膜。
     pub feather_px: u32,
     /// 是否做白底去污染。原背景非纯色时该修正可能失效，可关闭。
     pub decontaminate: bool,
@@ -95,12 +96,16 @@ impl BackgroundOptions {
     pub fn scaled_to(&self, scale: f32) -> Self {
         let s = scale.clamp(0.0, 1.0);
         Self {
-            feather_px: ((self.feather_px as f32) * s).round() as u32,
+            // 大图缩为预览时，非零羽化至少保留一像素，否则会意外关闭抠图细化。
+            feather_px: ((self.feather_px as f32 * s).round() as u32)
+                .max(u32::from(self.feather_px > 0)),
             edge_offset: self.edge_offset * s,
             ..self.clone()
         }
     }
-}/// 背景颜色模型。
+}
+
+/// 背景颜色模型。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackgroundModel {
     /// 估计出的背景色
@@ -240,7 +245,10 @@ fn compute_diff(img: &RgbaImage, model: &BackgroundModel) -> Vec<u8> {
 ///
 /// 采用 **4 邻域**而不是 8 邻域：8 邻域会沿对角缝隙渗入发丝内部，
 /// 导致发丝被过度侵蚀；4 邻域更保守，能保住细结构。
-fn flood_fill_background(diff: &[u8], w: u32, h: u32, threshold: u8) -> Vec<bool> {
+fn flood_fill_background(matte: &Matte<'_>, feather: u32) -> Vec<bool> {
+    let (w, h) = matte.image.dimensions();
+    let diff = matte.diff;
+    let threshold = matte.threshold.round() as u8;
     let n = (w * h) as usize;
     let mut mask = vec![false; n];
     let mut queue: VecDeque<u32> = VecDeque::new();
@@ -262,40 +270,42 @@ fn flood_fill_background(diff: &[u8], w: u32, h: u32, threshold: u8) -> Vec<bool
         push(y * w + w - 1, &mut mask, &mut queue); // 右边
     }
 
+    // 两侧各允许一段羽化宽度，最多跨过 4 像素，不能一路穿透宽的浅色主体。
+    let max_steps = 1 + 2 * feather.min(2);
     // 广度优先扩散
     while let Some(idx) = queue.pop_front() {
         let x = idx % w;
         let y = idx / w;
-        // 左
-        if x > 0 {
-            let ni = idx - 1;
-            if !mask[ni as usize] && diff[ni as usize] <= threshold {
-                mask[ni as usize] = true;
-                queue.push_back(ni);
-            }
-        }
-        // 右
-        if x + 1 < w {
-            let ni = idx + 1;
-            if !mask[ni as usize] && diff[ni as usize] <= threshold {
-                mask[ni as usize] = true;
-                queue.push_back(ni);
-            }
-        }
-        // 上
-        if y > 0 {
-            let ni = idx - w;
-            if !mask[ni as usize] && diff[ni as usize] <= threshold {
-                mask[ni as usize] = true;
-                queue.push_back(ni);
-            }
-        }
-        // 下
-        if y + 1 < h {
-            let ni = idx + w;
-            if !mask[ni as usize] && diff[ni as usize] <= threshold {
-                mask[ni as usize] = true;
-                queue.push_back(ni);
+        // 发丝交叉会圈住小块底色。沿原方向探查半透明细线，
+        // 只把另一端的背景入队，发丝本身仍交给后续的透明度估算。
+        for (stride, available) in [
+            (-1, x),
+            (1, w - 1 - x),
+            (-(w as i32), y),
+            (w as i32, h - 1 - y),
+        ] {
+            let mut next = idx;
+            let steps = available.min(max_steps);
+            let (mut low, mut high) = (u8::MAX, 0);
+            for step in 0..steps {
+                next = next.wrapping_add_signed(stride);
+                let j = next as usize;
+                if mask[j] {
+                    break;
+                }
+                if diff[j] <= threshold {
+                    // 多像素等色实线通常属于轮廓，只有浓淡变化的发丝才允许跨过。
+                    if step <= 1 || high - low >= 12 {
+                        mask[j] = true;
+                        queue.push_back(next);
+                    }
+                    break;
+                }
+                if step + 1 == steps || !matte.translucent_strand(j) {
+                    break;
+                }
+                low = low.min(diff[j]);
+                high = high.max(diff[j]);
             }
         }
     }
@@ -358,26 +368,6 @@ fn erode(mask: &[bool], w: u32, h: u32, radius: u32) -> Vec<bool> {
     grown.into_iter().map(|v| !v).collect()
 }
 
-/// 对 alpha 做 3x3 均值平滑（仅在过渡带内），抑制锯齿。
-fn smooth_alpha_band(alpha: &mut [f32], band: &[bool], w: u32, h: u32) {
-    let src = alpha.to_vec();
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            let i = (y * w + x) as usize;
-            if !band[i] {
-                continue;
-            }
-            let mut sum = 0.0;
-            for dy in 0..3u32 {
-                for dx in 0..3u32 {
-                    sum += src[(((y - 1 + dy) * w) + (x - 1 + dx)) as usize];
-                }
-            }
-            alpha[i] = sum / 9.0;
-        }
-    }
-}
-
 /// 执行换背景。
 ///
 /// 动画图会用**第一帧**估计背景模型，随后逐帧独立抠图合成：
@@ -403,12 +393,10 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
     // 用第一帧估计背景模型
     let model = estimate_background(&img.frames[0].pixels)?;
     // 硬阈值：背景本身有噪声时适当放宽，否则固定阈值可能把背景判成前景。
-    // 该阈值同时是洪水填充的判据与软边过渡带的下界，
-    // 因此界面上的「判定阈值」直接决定了「多接近背景算背景」。
-    let tol_px = (opts.tolerance * 255.0).max(model.noise * 4.0).clamp(4.0, 200.0);
-    // 过渡带上界：固定跨度而非按比例放大，避免阈值上移时上下界同步抬高、
-    // 净效果互相抵消（旧实现的问题，表现为滑杆调节几乎无效）。
-    let tol_hi = (tol_px + TOLERANCE_SPAN).min(255.0);
+    // 阈值同时控制连通域、弱发丝的噪声下限与无可靠前景参照时的软边过渡。
+    let tol_px = (opts.tolerance * 255.0)
+        .max(model.noise * 4.0)
+        .clamp(4.0, 200.0);
     // 「边缘收放」对应的几何平移量
     let edge_r = (opts.edge_offset.abs() * EDGE_MAX_PX).round() as u32;
 
@@ -422,7 +410,13 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
     for f in &img.frames {
         let diff = compute_diff(&f.pixels, &model);
         let strict = tol_px.round() as u8;
-        let bg_orig = flood_fill_background(&diff, w, h, strict);
+        let matte = Matte {
+            image: &f.pixels,
+            diff: &diff,
+            model: &model,
+            threshold: tol_px,
+        };
+        let bg_orig = flood_fill_background(&matte, opts.feather_px);
 
         // 边缘收放（几何）：正值收缩前景 => 膨胀背景掩膜；负值扩张前景 => 腐蚀背景掩膜。
         let bg_mask = if edge_r == 0 {
@@ -433,50 +427,42 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
             erode(&bg_orig, w, h, edge_r)
         };
 
-        // 过渡带 = 背景掩膜外扩 feather 后减去其自身
-        let dilated = if opts.feather_px > 0 {
-            dilate(&bg_mask, w, h, opts.feather_px)
-        } else {
-            bg_mask.clone()
-        };
-
-        // 计算 alpha：1 表示完全不透明的前景
-        let n = (w * h) as usize;
+        // 用内外两侧的过渡带找回被硬阈值吞掉的淡发丝。手动收放时尊重用户
+        // 平移过的边界，避免把刚收缩的背景又自动补回，或冲掉扩张部分。
+        let feather = opts.feather_px;
+        let inner = dilate(&bg_mask, w, h, feather);
+        let outer = (feather > 0 && edge_r == 0).then(|| erode(&bg_mask, w, h, feather));
+        let floor = matte.noise_floor();
+        let n = diff.len();
         let mut alpha = vec![1.0f32; n];
         let mut bg_count = 0usize;
-        let mut feather_count = 0usize;
-        let mut band = vec![false; n];
-
         for i in 0..n {
             if bg_mask[i] {
-                // 明确背景：完全透明
-                alpha[i] = 0.0;
                 bg_count += 1;
-            } else if dilated[i] && !bg_orig[i] {
-                // 过渡带：按颜色距离给出半透明值。
-                // 条件里的 `!bg_orig[i]` 很关键——因「扩张前景」而从原背景
-                // 收回的像素本身就接近背景色，若按颜色距离计算会被判成全透明，
-                // 反而抵消掉扩张效果，因此这些像素一律按实心前景处理。
-                band[i] = true;
-                let d = diff[i] as f32;
-                let a = ((d - tol_px) / (tol_hi - tol_px)).clamp(0.0, 1.0);
-                alpha[i] = a;
-                if a > 0.0 && a < 1.0 {
-                    feather_count += 1;
+                alpha[i] = 0.0;
+                if let Some(exterior) = &outer {
+                    if diff[i] as f32 > floor {
+                        // 远离主体的细线只有在两侧都是底色时才允许恢复。
+                        let thin = matte.thin_line(i, &bg_orig);
+                        if thin || !exterior[i] {
+                            alpha[i] = matte.coverage(i, thin);
+                        }
+                    }
                 }
+            } else if inner[i] && !bg_orig[i] && diff[i] > strict {
+                // 被前景包围的同色区域保持实心，不能仅凭颜色挖空衣领。
+                alpha[i] = matte.coverage(i, matte.thin_line(i, &bg_orig));
             }
-            // 其余像素保持 alpha = 1（保护被前景包围的浅色区域，如白衬衫）
         }
 
-        if opts.smooth_alpha {
-            smooth_alpha_band(&mut alpha, &band, w, h);
+        // 平滑需要复制透明度缓冲，先释放全图掩膜，避免大图预览和导出占用叠加。
+        drop((outer, inner, bg_mask, bg_orig, diff));
+        if feather > 0 && opts.smooth_alpha {
+            smooth_alpha_band(&mut alpha, w, h);
         }
-
-        // 合成
+        // 报告按平滑后的实际过渡像素统计，背景占比仍反映连通域与收放结果。
+        let feather_count = alpha.iter().filter(|&&a| a > 0.0 && a < 1.0).count();
         let out = composite(&f.pixels, &alpha, &model, opts);
-
-        // 释放掩膜，降低峰值内存
-        band.clear();
 
         frames.push(Frame {
             pixels: out,
@@ -486,8 +472,6 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
         last_bg_ratio = bg_count as f32 / n as f32;
         last_feather_ratio = feather_count as f32 / n as f32;
     }
-
-    let _ = &mut last_bg_ratio;
 
     Ok(BackgroundOutput {
         image: RasterImage::from_frames(w, h, frames),
@@ -514,46 +498,33 @@ fn composite(
     let mut out = RgbaImage::new(w, h);
     let target = opts.target_color;
     let bgc = model.color;
-    // alpha 下限：过小的 alpha 会让除法放大噪声，且这些像素视觉上已接近纯背景
-    const ALPHA_EPS: f32 = 0.20;
-
-    for (i, px) in src.pixels().enumerate() {
+    // 直接计算预乘色 a·F = I - (1-a)·Bg，避免对极淡发丝做小数除法，
+    // 也无需人为抬高 alpha。原图自身的透明度只参与最终合成。
+    for ((dst, px), &a) in out.pixels_mut().zip(src.pixels()).zip(alpha) {
         let p = px.0;
-        let mut a = alpha[i].clamp(0.0, 1.0);
-        // 原图自带 alpha 时相乘保留，避免把原本透明的区域重新画实
-        if opts.preserve_original_alpha {
-            a *= p[3] as f32 / 255.0;
-        }
-
-        let out_rgb = if a <= 0.0 {
-            // 完全背景 → 直接输出目标底色
-            target
-        } else if a >= 1.0 {
-            // 完全前景 → 原色
-            [p[0], p[1], p[2]]
+        let opacity = if opts.preserve_original_alpha {
+            p[3] as f32 / 255.0
         } else {
-            // 半透明：先去污染还原前景真实颜色，再与目标底色混合
-            let (fr, fg, fb) = if opts.decontaminate {
-                let ae = a.max(ALPHA_EPS);
-                let inv = 1.0 - ae;
-                (
-                    ((p[0] as f32 - inv * bgc[0]) / ae).clamp(0.0, 255.0),
-                    ((p[1] as f32 - inv * bgc[1]) / ae).clamp(0.0, 255.0),
-                    ((p[2] as f32 - inv * bgc[2]) / ae).clamp(0.0, 255.0),
-                )
-            } else {
-                (p[0] as f32, p[1] as f32, p[2] as f32)
-            };
-            [
-                (a * fr + (1.0 - a) * target[0] as f32).round().clamp(0.0, 255.0) as u8,
-                (a * fg + (1.0 - a) * target[1] as f32).round().clamp(0.0, 255.0) as u8,
-                (a * fb + (1.0 - a) * target[2] as f32).round().clamp(0.0, 255.0) as u8,
-            ]
+            1.0
         };
-
-        out.put_pixel(i as u32 % w, i as u32 / w, Rgba([out_rgb[0], out_rgb[1], out_rgb[2], 255]));
+        let coverage = a * opacity;
+        if coverage <= 0.0 {
+            *dst = Rgba([target[0], target[1], target[2], 255]);
+        } else if coverage >= 1.0 {
+            *dst = Rgba([p[0], p[1], p[2], 255]);
+        } else {
+            for c in 0..3 {
+                let premultiplied = if opts.decontaminate && a < 1.0 {
+                    (p[c] as f32 - (1.0 - a) * bgc[c]).clamp(0.0, 255.0 * a)
+                } else {
+                    a * p[c] as f32
+                };
+                dst[c] =
+                    (opacity * premultiplied + (1.0 - coverage) * target[c] as f32).round() as u8;
+            }
+            dst[3] = 255;
+        }
     }
-    let _ = h;
     out
 }
 
@@ -660,11 +631,7 @@ mod tests {
 
     #[test]
     fn 去污染消除发丝白边() {
-        // 构造半透明前景像素：50% 的黑混合 50% 的白背景 → 原图呈中灰。
-        // 灰度取 205 是刻意的——它到背景色（255）的距离落在过渡带的颜色区间内
-        // （默认阈值 0.12 → 下界约 30.6、上界约 70.6 色阶，205 对应距离 50），
-        // 因此会被判为半透明像素，去污染修正才会真正参与运算。
-        // 若取 128（距离 127）会直接被判成实心前景，测试就失去了意义。
+        // 两像素宽的淡灰发丝混有大量白底，去污染后应比直接合成更暗。
         let mut img = RgbaImage::from_pixel(30, 30, Rgba([255, 255, 255, 255]));
         for y in 10..20 {
             for x in 14..16 {
@@ -710,10 +677,94 @@ mod tests {
             .map(|p| p.0[0] as f32)
             .sum::<f32>()
             / (30.0 * 30.0);
-        assert!(
-            rw <= rwo,
-            "去污染后 R 通道不应高于直通合成（{rw} vs {rwo}）"
-        );
+        assert!(rw < rwo, "去污染后 R 通道不应高于直通合成（{rw} vs {rwo}）");
+    }
+
+    #[test]
+    fn 不同底色按邻近发色还原淡发丝和半透明边缘() {
+        let hair = [42, 26, 20];
+        for (bg, target) in [
+            ([255, 255, 255], [67, 142, 219]),
+            ([67, 142, 219], [212, 41, 50]),
+        ] {
+            // 已知真实发色和覆盖率，直接对比换底后每个通道的理论值。
+            let mix = |base: [u8; 3], a: f32| {
+                let mut px = [255; 4];
+                for c in 0..3 {
+                    px[c] = (base[c] as f32 * (1.0 - a) + hair[c] as f32 * a).round() as u8;
+                }
+                Rgba(px)
+            };
+            let mut img = RgbaImage::from_pixel(40, 40, mix(bg, 0.0));
+            for y in 8..32 {
+                for x in 12..30 {
+                    let a = match x {
+                        12 => 0.1,
+                        13 => 0.5,
+                        _ => 1.0,
+                    };
+                    img.put_pixel(x, y, mix(bg, a));
+                }
+            }
+            let out = set_background_color(&RasterImage::from_image(img), target).unwrap();
+            for (x, a) in [(11, 0.0), (12, 0.1), (13, 0.5), (14, 1.0)] {
+                let actual = out.image.first().get_pixel(x, 20).0;
+                let expected = mix(target, a).0;
+                for c in 0..3 {
+                    assert!(
+                        actual[c].abs_diff(expected[c]) <= 3,
+                        "覆盖率 {a}，得到 {actual:?}，预期 {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 交叉发丝围住的底色应换掉并保留单像素细线() {
+        let mut img = RgbaImage::from_pixel(40, 40, Rgba([255; 4]));
+        // 一圈半透明发丝包住白底，中间另有一根低于判定阈值的淡发丝。
+        for i in 10..=30 {
+            for (x, y) in [(10, i), (30, i), (i, 10), (i, 30)] {
+                img.put_pixel(x, y, Rgba([142, 142, 142, 255]));
+            }
+        }
+        for y in 15..25 {
+            img.put_pixel(20, y, Rgba([232, 232, 232, 255]));
+        }
+        let input = RasterImage::from_image(img);
+        let out = set_background_color(&input, [67, 142, 219]).unwrap();
+        let px = out.image.first();
+        assert_eq!(px.get_pixel(19, 20).0, [67, 142, 219, 255]);
+        assert!((119..=128).contains(&px.get_pixel(10, 20)[2]));
+        assert!((196..=204).contains(&px.get_pixel(20, 20)[2]));
+        // 禁用羽化后仍按严格连通域处理，不能跨过这圈像素。
+        let hard = replace_background(
+            &input,
+            &BackgroundOptions {
+                feather_px: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hard.image.first().get_pixel(19, 20).0, [255; 4]);
+        assert_eq!(hard.report.feathered_ratio, 0.0);
+    }
+
+    #[test]
+    fn 原始透明度不参与反解原底色() {
+        let mut img = white_bg_with_center(40, 40);
+        img.put_pixel(20, 20, Rgba([80, 60, 40, 128]));
+        let out = set_background_color(&RasterImage::from_image(img), [20, 20, 20]).unwrap();
+        assert_eq!(out.image.first().get_pixel(20, 20).0, [50, 40, 30, 255]);
+    }
+
+    #[test]
+    fn 大图降采样只在显式关闭羽化时使用硬边() {
+        let mut opts = BackgroundOptions::default();
+        assert_eq!(opts.scaled_to(900.0 / 4000.0).feather_px, 1);
+        opts.feather_px = 0;
+        assert_eq!(opts.scaled_to(900.0 / 4000.0).feather_px, 0);
     }
 
     #[test]

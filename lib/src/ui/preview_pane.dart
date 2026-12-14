@@ -184,24 +184,29 @@ class _PreviewPaneState extends State<PreviewPane> {
         border: Border.all(color: AppTokens.border),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Center(
-        child: bytes == null
-            ? const Text(
-                '尚未生成预览',
-                style: TextStyle(color: AppTokens.textTertiary, fontSize: 12),
-              )
-            : Image.memory(
-                bytes,
-                // 版本号变化即强制重建：字节数相同但内容不同的预览也能正确刷新
-                key: ValueKey('${job.id}_${original}_${job.previewRevision}'),
-                fit: BoxFit.contain,
-                gaplessPlayback: true,
-                filterQuality: FilterQuality.medium,
-                errorBuilder: (_, _, _) => const Text(
-                  '无法显示此图片',
-                  style: TextStyle(color: AppTokens.textSecondary, fontSize: 12),
+      // 缩放状态跟随图片和视图，调底色时仅更新内部图像，保留放大的发丝位置。
+      child: InteractiveViewer(
+        key: ValueKey((job.id, original)),
+        maxScale: 8,
+        child: Center(
+          child: bytes == null
+              ? const Text(
+                  '尚未生成预览',
+                  style: TextStyle(color: AppTokens.textTertiary, fontSize: 12),
+                )
+              : Image.memory(
+                  bytes,
+                  // 版本号变化即强制重建：字节数相同但内容不同的预览也能正确刷新
+                  key: ValueKey('${job.id}_${original}_${job.previewRevision}'),
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, _, _) => const Text(
+                    '无法显示此图片',
+                    style: TextStyle(color: AppTokens.textSecondary, fontSize: 12),
+                  ),
                 ),
-              ),
+        ),
       ),
     );
   }
