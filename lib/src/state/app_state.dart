@@ -420,6 +420,9 @@ class AppState extends ChangeNotifier {
     if (processing) return;
     final job = selectedJob;
     if (job == null) return;
+    // 已完成的效果页以导出文件为准，切换图片或批处理结束都不再从原图重做抠图。
+    final output = job.status == JobStatus.done ? job.outputBytes : null;
+    if (output != null && job.previewBytes != null) return;
     if (!settings.isEffective) {
       // 没有任何处理动作时直接展示原图，省去一次内核调用
       job.previewBytes = null;
@@ -429,12 +432,14 @@ class AppState extends ChangeNotifier {
       return;
     }
 
-    final box = syncCropBox();
-    final options = settings.toDto(
-      cropBox: box,
-      presetWidthPx: presetWidthPx,
-      presetHeightPx: presetHeightPx,
-    );
+    // 不支持直接显示的成品只做格式转换，不能再裁剪或换一次背景。
+    final options = output != null
+        ? const ProcessOptionsDto()
+        : settings.toDto(
+            cropBox: syncCropBox(),
+            presetWidthPx: presetWidthPx,
+            presetHeightPx: presetHeightPx,
+          );
 
     job.previewLoading = true;
     notifyListeners();
@@ -444,11 +449,11 @@ class AppState extends ChangeNotifier {
 
     try {
       // 原生端原始字节不在内存里，按路径读回；读完即用即弃，不回填缓存
-      final source = await job.loadBytes();
+      final source = output ?? await job.loadBytes();
       if (token != _previewToken) return;
       job.previewBytes = makePreview(
         bytes: source,
-        filename: job.name,
+        filename: output == null ? job.name : job.outputName,
         options: options,
         maxSide: 900,
       );
@@ -494,12 +499,15 @@ class AppState extends ChangeNotifier {
     // 因此从置位那一刻起的所有步骤（含列表复制、参数转换）都必须受 finally 保护。
     try {
       processing = true;
+      // 使等待帧或读盘中的快速预览失效，避免它晚于成品返回并覆盖效果页。
+      _previewToken++;
       progress = 0;
       processedCount = 0;
       lastError = null;
       targets = List<ImageJob>.from(jobs);
       batchTotal = targets.length;
       for (final j in targets) {
+        j.previewLoading = false;
         j.status = JobStatus.processing;
         j.error = null;
       }
@@ -531,10 +539,8 @@ class AppState extends ChangeNotifier {
               presetHeightPx: presetH,
             ),
           );
-          job.outputBytes = r.bytes;
           job.outputName = _outputNameFor(job, r);
-          job.result = r;
-          job.status = JobStatus.done;
+          job.showResult(r);
           ok++;
         } catch (e) {
           job.error = _readableError(e);

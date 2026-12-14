@@ -86,8 +86,18 @@ class ImageJob {
   /// 失败原因
   String? error;
 
-  /// 预览图字节（JPEG）。与选中项联动刷新
+  /// 调参时缓存小图，处理完成后直接引用导出字节，不复制整份成品。
   Uint8List? previewBytes;
+
+  /// 处理成功后立即切到成品。Flutter 无法直接显示 TIFF，另行解码缩略图。
+  void showResult(ProcessResultDto value) {
+    result = value;
+    outputBytes = value.bytes;
+    status = JobStatus.done;
+    previewBytes = value.format == 'tiff' ? null : outputBytes;
+    previewLoading = false;
+    previewRevision++;
+  }
 
   /// 预览版本号。
   ///
@@ -164,6 +174,8 @@ class ImageJob {
 
   /// 重置处理结果，用于参数变更后重新处理
   void resetResult() {
+    // 调参后不能继续显示旧成品，也不能让预览持有已作废的大文件。
+    if (status == JobStatus.done) previewBytes = null;
     status = JobStatus.pending;
     outputBytes = null;
     outputName = null;

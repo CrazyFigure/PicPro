@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picpro/src/models.dart';
+import 'package:picpro/src/rust/api/dto.dart';
+import 'package:picpro/src/state/app_state.dart';
 
 /// 原始字节的生命周期测试。
 ///
@@ -97,6 +99,37 @@ void main() {
   });
 
   group('ImageJob 结果重置', () {
+    test('处理完成和再次刷新均直接显示导出字节，改参数后释放旧成品', () async {
+      final state = AppState();
+      addTearDown(state.dispose);
+      final job = ImageJob(id: 'r', name: 'a.jpg', byteSize: 3)
+        ..previewBytes = Uint8List.fromList([1, 2, 3]);
+      state.jobs.add(job);
+      state.selectedJobId = job.id;
+      // 故意使预览与成品字节数相同，防止按长度判断是否需要刷新。
+      final output = Uint8List.fromList([4, 5, 6]);
+      job.showResult(ProcessResultDto(
+        bytes: output,
+        width: 4936,
+        height: 4936,
+        format: 'jpg',
+        formatName: 'JPEG',
+        sourceFormatName: 'JPEG',
+        quality: 90,
+        scale: 1,
+        notes: const [],
+        warnings: const [],
+      ));
+      expect(job.previewRevision, 1);
+      expect(job.previewBytes, same(output));
+      await state.refreshPreview();
+      expect(job.previewBytes, same(job.outputBytes));
+      expect(job.previewBytes, same(output));
+      state.settingsChanged();
+      expect(job.previewBytes, isNull);
+      expect(job.outputBytes, isNull);
+    });
+
     test('重置只清结果，不动源信息与取景框', () {
       final job = ImageJob(id: 'r', name: 'g.png', byteSize: 10);
       job.status = JobStatus.done;

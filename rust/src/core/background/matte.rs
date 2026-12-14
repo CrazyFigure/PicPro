@@ -88,6 +88,9 @@ impl Matte<'_> {
         // 交叉发丝也可能形成 2×2 交点。种子必须贴着明确主体，且附近存在
         // 完整的 3×3 同色内部。仅对接缝做检查，不缓存整件衣服的像素坐标。
         let (hi, lo) = self.chroma_channels();
+        // 原片中的几像素可能仅是 JPEG 混色带。把稳定内区的半径按长边
+        // 折算到约 900px 的预览尺度，避免偶然的交点保护整圈相连的发梢。
+        let scale = (self.image.width().max(self.image.height()) / 900).clamp(1, 8) as i32;
         let stable_core = |i: usize| {
             let (x, y) = ((i % w) as i32, (i / w) as i32);
             // 细发叠在彩底上也会形成小片近色区。混色方向与深色发丝一致时，
@@ -97,12 +100,13 @@ impl Matte<'_> {
             let ambiguous = self.model.color[hi] - self.model.color[lo] >= MIN_CHROMA
                 && a > 0.0
                 && error < 18.0;
-            // 混色区需要 5×5 支持；纯色小发夹仍可用原来的 3×3 范围。
-            let radius = if ambiguous && !self.uniform_square(x - 1, y - 1, p, 2) {
+            // 混色区至少需要 5×5 支持，预览上的纯色小发夹仍可用 3×3 范围。
+            let radius = if ambiguous && !self.uniform_square(x - 1, y - 1, p, 2, 3) {
                 2
             } else {
                 1
             };
+            let radius = radius.max(scale);
             (-radius..=radius).all(|dy| {
                 (-radius..=radius).all(|dx| {
                     self.index(x + dx, y + dy).is_some_and(|j| {
@@ -118,7 +122,16 @@ impl Matte<'_> {
                 && self.adjacent(i).any(|j| self.diff[j] as f32 > upper)
                 && self.adjacent(i).any(|j| {
                     // 跳过紧贴衣领的一个压缩噪点，但不要越过色块边界。
-                    candidate[j] && (stable_core(j) || self.adjacent(j).any(stable_core))
+                    if !candidate[j] {
+                        return false;
+                    }
+                    // 从接缝向色块内部移动，确保更大的采样窗不会跨回主体。
+                    let dx = (j % w) as i32 - (i % w) as i32;
+                    let dy = (j / w) as i32 - (i / w) as i32;
+                    let x = (i % w) as i32 + dx * scale;
+                    let y = (i / w) as i32 + dy * scale;
+                    self.index(x, y)
+                        .is_some_and(|k| stable_core(k) || self.adjacent(k).any(stable_core))
                 })
             {
                 protected[i] = true;
@@ -157,6 +170,8 @@ impl Matte<'_> {
             }
         }
         // 根据分辨率限制搜索深度，预览和原图都覆盖同一比例的发梢。
+        // 大图发尾可能超过 64 像素。扩散只访问一次，允许覆盖完整的混色区，
+        // 单点搜索参照色仍限制在 64 像素以内。
         for _ in 0..self.reach() {
             if queue.is_empty() {
                 break;
@@ -173,13 +188,13 @@ impl Matte<'_> {
         }
     }
 
-    /// 上限约为长边的 2%，小图至少取 6 像素，大图最多查 64 像素。
+    /// 上限约为长边的 2%，小图至少取 6 像素。
     fn reach(&self) -> i32 {
-        (self.image.width().max(self.image.height()) / 45).clamp(6, 64) as i32
+        (self.image.width().max(self.image.height()) / 45).clamp(6, 128) as i32
     }
 
     /// 取底色最强和最弱的通道，用色差排除单纯的亮度变化。
-    fn chroma_channels(&self) -> (usize, usize) {
+    pub(super) fn chroma_channels(&self) -> (usize, usize) {
         let bg = self.model.color;
         let (mut hi, mut lo) = (0, 0);
         for c in 1..3 {
@@ -223,7 +238,10 @@ impl Matte<'_> {
         let hair = (0..3)
             .all(|c| (p[c] as f32 - p[lo] as f32 - spill * (bg[c] - bg[lo])).abs() <= 22.0)
             && (brightness(p) - spill * luma(bg)) < 58.0;
-        // 连续的实色面可能是蓝色发夹或衣物，不能当作半透明细丝反解。
+        // 灰色衣袖的纹理也会带有弱色偏。没有透明度证据且各通道都比深色
+        // 发丝亮时，不用更暗的邻居反推覆盖率，否则会在实心衣料上留下彩点。
+        // 若附近有与背景反向的明确肤色，仍允许后面的三通道投影消除脸侧色边。
+        let weak_tint = alpha == 1.0 && tint < span * 0.25 && p[lo] >= 38;
         if alpha == 1.0 && self.flat_patch(i, p, 5) {
             return None;
         }
@@ -231,7 +249,7 @@ impl Matte<'_> {
         let mut score = f32::MAX;
         for (dx, dy) in AXES {
             for sign in [-1, 1] {
-                for r in 1..=self.reach() {
+                for r in 1..=self.reach().min(64) {
                     // 更远的参考色即便完全匹配，也不会优于当前候选。
                     if r as f32 * 0.3 >= score {
                         break;
@@ -247,7 +265,7 @@ impl Matte<'_> {
                         break;
                     }
                     let max = q[0].max(q[1]).max(q[2]);
-                    if hair && max <= 75 && max - q[0].min(q[1]).min(q[2]) <= 12 {
+                    if !weak_tint && hair && max <= 75 && max - q[0].min(q[1]).min(q[2]) <= 12 {
                         let contrast = luma(bg) - brightness(q);
                         if contrast > 55.0 {
                             let a = ((luma(bg) - brightness(p)) / contrast).clamp(0.0, 1.0);
@@ -261,8 +279,10 @@ impl Matte<'_> {
                         }
                         break;
                     }
-                    // 肤色等非中性前景用三通道投影恢复，限制反向色差和拟合误差。
-                    if q[lo] as i16 - q[hi] as i16 > 18 {
+                    // 肤色和灰色衣料都可作为参照。灰色仅校正明显的色偏，保留织物纹理。
+                    let neutral =
+                        !weak_tint && !hair && tint > 20.0 && max - q[0].min(q[1]).min(q[2]) <= 12;
+                    if q[lo] as i16 - q[hi] as i16 > 18 || neutral {
                         let (a, error) = self.project(p, q);
                         let cost = error + r as f32 * 0.3;
                         if error < 20.0 && cost < score {
@@ -276,7 +296,18 @@ impl Matte<'_> {
         }
         // 稀疏飞发可能在所有方向上都只能采到底色。严格符合深色混色模型
         // 时复用细丝参照，保留它本身的深浅，不能直接置为目标色。
-        if best.is_none() && hair {
+        if best.is_none() && hair && !weak_tint {
+            // 高分辨率发尾间可能没有纯色参照，JPEG 还会把暗部通道截到零。
+            // 亮度与色度都支持同一覆盖率时，沿用上面实心发丝的估算方式。
+            let contrast = luma(bg) - brightness(DARK_HAIR);
+            let a = ((luma(bg) - brightness(p)) / contrast.max(1.0)).clamp(0.0, 1.0);
+            // 通道被截断后色度高估了底色比例，放宽这部分误差，仍按亮度保留发量。
+            let clipped = p[lo] <= 5 && spill > 0.2;
+            let tolerance = if clipped { 0.55 } else { 0.32 };
+            if contrast > 55.0 && (a + spill - 1.0).abs() < tolerance && a < 0.95 {
+                return Some((a, DARK_HAIR));
+            }
+            // 暗底的明度对比不够时，仍可用三通道投影校验。
             let (a, error) = self.project(p, DARK_HAIR);
             if error < 14.0 && a < 0.95 {
                 return Some((a, DARK_HAIR));
@@ -289,17 +320,18 @@ impl Matte<'_> {
     fn flat_patch(&self, i: usize, p: [u8; 4], tolerance: u8) -> bool {
         let w = self.image.width() as usize;
         let (x, y) = ((i % w) as i32, (i / w) as i32);
-        [x - 2, x].into_iter().any(|left| {
-            [y - 2, y]
+        let side = (self.image.width().max(self.image.height()) / 900).clamp(3, 9) as i32;
+        [x + 1 - side, x].into_iter().any(|left| {
+            [y + 1 - side, y]
                 .into_iter()
-                .any(|top| self.uniform_square(left, top, p, tolerance))
+                .any(|top| self.uniform_square(left, top, p, tolerance, side))
         })
     }
 
-    /// 用完整的 3×3 色块作实色证据；越界部分不外推。
-    fn uniform_square(&self, x: i32, y: i32, p: [u8; 4], tolerance: u8) -> bool {
-        (0..3).all(|dy| {
-            (0..3).all(|dx| {
+    /// 用完整的方形色块作实色证据；越界部分不外推。
+    fn uniform_square(&self, x: i32, y: i32, p: [u8; 4], tolerance: u8, side: i32) -> bool {
+        (0..side).all(|dy| {
+            (0..side).all(|dx| {
                 self.index(x + dx, y + dy).is_some_and(|j| {
                     let q = &self.image.as_raw()[j * 4..j * 4 + 3];
                     (0..3).all(|c| p[c].abs_diff(q[c]) <= tolerance)

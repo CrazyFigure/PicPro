@@ -13,8 +13,7 @@ import 'widgets.dart';
 
 /// 预览面板。
 ///
-/// 「效果」直接使用内核产出的图，与最终成品走同一条流水线，
-/// 因此所见即所得——包括换背景后的真实边缘效果；
+/// 「效果」调参时显示降采样预览，处理成功后显示导出的成品。
 /// 「构图」则在**原图**上叠加可取景的裁剪框，因为成品已经是裁好的，
 /// 在上面画框没有意义。
 class PreviewPane extends StatefulWidget {
@@ -133,7 +132,7 @@ class _PreviewPaneState extends State<PreviewPane> {
       );
     }
 
-    // 「效果」页用的是内核产出的预览图，本身很小，无需读回原图
+    // 处理完成后这里直接显示导出文件，放大时也能检查原尺寸边缘。
     return _imageBox(job.previewBytes, original: false, job: job);
   }
 
@@ -258,7 +257,9 @@ class _PreviewTag extends StatelessWidget {
   Widget build(BuildContext context) {
     final (label, color) = showOriginal
         ? ('原图', AppTokens.textSecondary)
-        : (job.previewBytes == null ? ('未处理', AppTokens.textTertiary) : ('预览', AppTokens.primary));
+        : job.previewBytes == null
+            ? ('未处理', AppTokens.textTertiary)
+            : (job.status == JobStatus.done ? '成品' : '快速预览', AppTokens.primary);
     return StatusChip(label: label, color: color);
   }
 }

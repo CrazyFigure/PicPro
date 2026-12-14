@@ -20,6 +20,7 @@
 //! 能力边界：背景若本身存在强渐变或复杂纹理，全局颜色模型会失效，
 //! 此时应改用云端 AI 抠图（内核已预留接口）。这一限制在界面上需要明确提示。
 
+mod gaps;
 mod matte;
 
 use std::collections::VecDeque;
@@ -418,7 +419,8 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
         };
         // 同时约束边界种子和扩散路径，防止相近底色的衣服从下边缘被灌入。
         let protected = matte.solid_regions();
-        let bg_orig = flood_fill_background(&matte, opts.feather_px, &protected);
+        let mut bg_orig = flood_fill_background(&matte, opts.feather_px, &protected);
+        matte.include_sleeve_gaps(&mut bg_orig, &protected);
 
         // 边缘收放（几何）：正值收缩前景 => 膨胀背景掩膜；负值扩张前景 => 腐蚀背景掩膜。
         let bg_mask = if edge_r == 0 {
@@ -445,7 +447,8 @@ pub fn replace_background(img: &RasterImage, opts: &BackgroundOptions) -> Result
                 bg_count += 1;
                 alpha[i] = 0.0;
                 if let Some(exterior) = &outer {
-                    if diff[i] as f32 > floor {
+                    // 缝内的局部底色可能比全局模型亮很多，不能把它反解为发丝。
+                    if diff[i] <= strict && diff[i] as f32 > floor {
                         // 远离主体的细线只有在两侧都是底色时才允许恢复。
                         let thin = matte.thin_line(i, &bg_orig);
                         if thin || !exterior[i] {
@@ -924,6 +927,90 @@ mod tests {
                 assert_eq!(*px.get_pixel(x, y), opaque(target));
             }
             assert_ne!(*px.get_pixel(5, 5), opaque(clip));
+        }
+    }
+
+    #[test]
+    fn 原片混色带不应被当作整片发饰保护() {
+        // 长边接近五千像素，发梢的混色带在原片中也能容纳 3×3 稳定色块。
+        let mut img = RgbaImage::from_pixel(100, 4936, Rgba([29, 141, 212, 255]));
+        let clip = Rgba([46, 134, 194, 255]);
+        for y in 100..200 {
+            for x in 20..80 {
+                let p = match y {
+                    100..=103 => [29, 116, 174, 255],
+                    104..=107 => [1, 82, 147, 255],
+                    _ => [24, 23, 22, 255],
+                };
+                img.put_pixel(x, y, Rgba(p));
+            }
+        }
+        // 同时有一块伸出发际线的近色发饰，不能因去色而丢失。
+        for y in 130..150 {
+            for x in 10..30 {
+                img.put_pixel(x, y, clip);
+            }
+        }
+        let out = set_background_color(&RasterImage::from_image(img), [255; 3]).unwrap();
+        let px = out.image.first();
+        for y in 100..108 {
+            let p = px.get_pixel(50, y);
+            assert!(p[2].abs_diff(p[0]) < 16 && p[0] < 240, "{y} {p:?}");
+        }
+        assert_eq!(*px.get_pixel(11, 140), clip);
+    }
+
+    #[test]
+    fn 换红底不应在偏蓝的灰色衣袖上留下红点() {
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([29, 141, 212, 255]));
+        let fabric = Rgba([53, 68, 85, 255]);
+        for y in 68..100 {
+            for x in 20..80 {
+                let p = match x {
+                    20 => Rgba([28, 93, 135, 255]),
+                    21 => Rgba([38, 79, 111, 255]),
+                    22..=24 => fabric,
+                    _ => Rgba([47, 49, 54, 255]),
+                };
+                img.put_pixel(x, y, p);
+            }
+        }
+        let out = set_background_color(&RasterImage::from_image(img), [255, 0, 0]).unwrap();
+        assert_eq!(*out.image.first().get_pixel(23, 85), fabric);
+    }
+
+    #[test]
+    fn 衣袖间封闭亮底随背景更换且保留同色装饰() {
+        let mut img = RgbaImage::from_pixel(300, 400, Rgba([29, 141, 212, 255]));
+        let suit = Rgba([53, 55, 59, 255]);
+        let light = Rgba([145, 234, 253, 255]);
+        for y in 250..400 {
+            for x in 40..260 {
+                img.put_pixel(x, y, suit);
+            }
+        }
+        for y in 320_u32..381 {
+            // 内部有边缘混色的三角缝、无混色的同形装饰和同色矩形衣料。
+            let width = 1 + (30 - y.abs_diff(350)) / 2;
+            for x in 0..width {
+                img.put_pixel(225 - x, y, light);
+                img.put_pixel(80 - x, y, light);
+            }
+            for x in 135..150 {
+                img.put_pixel(x, y, light);
+            }
+            for x in [225 - width, 226] {
+                img.put_pixel(x, y, Rgba([20, 100, 150, 255]));
+            }
+        }
+        let input = RasterImage::from_image(img);
+        for target in [[255; 3], [212, 41, 50]] {
+            let out = set_background_color(&input, target).unwrap();
+            let px = out.image.first();
+            assert_eq!(px.get_pixel(220, 350).0[..3], target);
+            assert_eq!(*px.get_pixel(230, 350), suit);
+            assert_eq!(*px.get_pixel(75, 350), light);
+            assert_eq!(*px.get_pixel(140, 350), light);
         }
     }
 
