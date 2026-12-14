@@ -23,6 +23,10 @@ on:
 permissions:
   contents: write
 
+# 让静态检查和三端构建使用项目验证过的同一套 SDK，避免 stable 升级引入新的弃用诊断。
+env:
+  FLUTTER_VERSION: '3.44.8'
+
 # 同一分支/标签上重复触发时取消旧运行，避免排队浪费
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,6 +60,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Analyze Dart code
@@ -75,6 +80,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Setup Rust (nightly)
@@ -154,6 +160,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Setup Rust
@@ -292,6 +299,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
       - name: Setup Rust
