@@ -49,12 +49,22 @@ class _CropSection extends StatelessWidget {
       children: [
         SectionHeader(
           title: '证件照规格',
-          trailing: AppSegmented(
-            options: const ['关', '预设', '自定义'],
-            index: s.cropMode.index,
-            onChanged: (i) => state.cropModeChanged(CropMode.values[i]),
+          trailing: Switch(
+            value: s.cropMode != CropMode.none,
+            onChanged: state.toggleCrop,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
         ),
+        if (s.cropMode != CropMode.none) ...[
+          const SizedBox(height: 10),
+          AppSegmented(
+            options: const ['预设', '自定义'],
+            index: s.cropMode == CropMode.custom ? 1 : 0,
+            onChanged: (i) => state.cropModeChanged(
+              i == 0 ? CropMode.preset : CropMode.custom,
+            ),
+          ),
+        ],
         if (s.cropMode == CropMode.preset) ...[
           const SizedBox(height: 10),
           _PresetPicker(
@@ -105,7 +115,7 @@ class _CropSection extends StatelessWidget {
 
 /// 取景操作提示。
 ///
-/// 这段文案不是装饰：取景框只在预览的「构图」页出现，不提示的话
+/// 这段文案不是装饰：取景框只在预览的「预设」页出现，不提示的话
 /// 用户根本不知道裁剪范围还能手动调整。
 class _CropFramingHint extends StatelessWidget {
   const _CropFramingHint({required this.state});
@@ -135,7 +145,7 @@ class _CropFramingHint extends StatelessWidget {
               const SizedBox(width: 6),
               const Expanded(
                 child: Text(
-                  '在预览的「构图」页拖动取景框',
+                  '在预览的「预设」页拖动取景框',
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -208,7 +218,7 @@ class _PresetPicker extends StatelessWidget {
       initialValue: value,
       isExpanded: true,
       hint: const Text('选择规格', style: TextStyle(fontSize: 13)),
-      style: const TextStyle(fontSize: 13, color: AppTokens.textPrimary),
+      style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontSize: 13),
       borderRadius: BorderRadius.circular(AppTokens.radiusSmall),
       items: [
         for (final entry in groups.entries)
@@ -361,54 +371,13 @@ class _BackgroundSection extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
-              LabeledSlider(
-                label: '判定阈值',
-                tooltip: '发丝消失时调低，背景有残留时调高',
-                value: s.tolerance,
-                min: 0.03,
-                max: 0.30,
-                divisions: 27,
-                valueLabel: s.tolerance.toStringAsFixed(2),
-                onChanged: (v) {
-                  s.tolerance = v;
-                  state.settingsChanged();
-                },
-              ),
-              LabeledSlider(
-                label: '边缘羽化',
-                tooltip: '控制发丝细化范围。建议从 2px 开始，设为 0 只保留硬边',
-                value: s.featherPx.toDouble(),
-                min: 0,
-                max: 8,
-                divisions: 8,
-                valueLabel: '${s.featherPx}px',
-                onChanged: (v) {
-                  s.featherPx = v.round();
-                  state.settingsChanged();
-                },
-              ),
-              LabeledSlider(
-                label: '边缘收放',
-                tooltip: '几何平移前景边界：正值收缩前景（去背景残留更彻底），'
-                    '负值扩张前景（保住更多发丝）',
-                value: s.edgeOffset,
-                min: -1,
-                max: 1,
-                // 内核最多平移 6 像素，每档对应成品上的 1 像素。
-                divisions: 12,
-                valueLabel: _edgeOffsetLabel(s.edgeOffset),
-                onChanged: (v) {
-                  s.edgeOffset = v;
-                  state.settingsChanged();
-                },
-              ),
-              ToggleRow(
-                label: '消除白边',
-                detail: '减少发丝间的原底色残留，可在预览中滚轮或双指放大检查',
-                value: s.decontaminate,
-                onChanged: (v) {
-                  s.decontaminate = v;
+              const SizedBox(height: 10),
+              // 仅调整背景判定范围，羽化与去白边保留默认值。
+              AppSegmented(
+                options: const ['保留细节', '标准', '加强去底'],
+                index: s.tolerance < 0.12 ? 0 : (s.tolerance > 0.12 ? 2 : 1),
+                onChanged: (i) {
+                  s.tolerance = const [0.08, 0.12, 0.18][i];
                   state.settingsChanged();
                 },
               ),
@@ -424,13 +393,6 @@ class _BackgroundSection extends StatelessWidget {
     );
   }
 
-  /// 与内核按最接近的整数像素收放的规则一致。
-  static String _edgeOffsetLabel(double v) {
-    final pixels = (v.abs() * 6).round();
-    if (pixels == 0) return '0 不变';
-    final dir = v > 0 ? '收缩' : '扩张';
-    return '$dir ${pixels}px';
-  }
 }
 
 // ---------------------------------------------------------------- 输出格式
@@ -450,7 +412,7 @@ class _FormatSection extends StatelessWidget {
         DropdownButtonFormField<String?>(
           initialValue: s.outputFormat,
           isExpanded: true,
-          style: const TextStyle(fontSize: 13, color: AppTokens.textPrimary),
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontSize: 13),
           borderRadius: BorderRadius.circular(AppTokens.radiusSmall),
           items: [
             const DropdownMenuItem<String?>(
@@ -561,16 +523,6 @@ class _SizeSection extends StatelessWidget {
             ],
           ),
         ],
-        const SizedBox(height: 6),
-        ToggleRow(
-          label: 'JPEG 无色度抽样',
-          detail: '即 4:4:4，证件照发丝与文字边缘更干净，体积略增',
-          value: s.jpegNoChromaSubsampling,
-          onChanged: (v) {
-            s.jpegNoChromaSubsampling = v;
-            state.settingsChanged();
-          },
-        ),
       ],
     );
   }

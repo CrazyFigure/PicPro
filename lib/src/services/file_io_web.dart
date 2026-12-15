@@ -1,4 +1,7 @@
+import 'dart:js_interop';
 import 'dart:typed_data';
+
+import 'package:web/web.dart' as web;
 
 import 'package:file_selector/file_selector.dart';
 
@@ -60,3 +63,25 @@ Future<Uint8List?> readFileBytes(String path) async => null;
 bool get canReloadFromDisk => false;
 
 bool get isWebPlatform => true;
+
+/// 跳过旧的 HTTP 缓存，使用同一路径更新缓存后再重载页面。
+Future<void> reloadWebApp() async {
+  await Future.wait([
+    for (final path in [
+      'flutter_bootstrap.js',
+      'main.dart.js',
+      'pkg/picpro_core.js',
+      'pkg/picpro_core_bg.wasm',
+    ])
+      _reloadResource(path),
+  ]);
+  web.window.location.reload();
+}
+
+Future<void> _reloadResource(String path) async {
+  final response = await web.window.fetch(
+    path.toJS, web.RequestInit(cache: 'reload'),
+  ).toDart;
+  if (!response.ok) throw StateError('无法刷新 $path');
+  await response.arrayBuffer().toDart;
+}

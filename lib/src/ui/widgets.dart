@@ -1,7 +1,36 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:provider/provider.dart';
+
 import '../app.dart';
+import '../state/app_state.dart';
+
+/// 快速连续操作时只提示最新一次结果，详细错误保留在顶部。
+Future<void> runWithNotice(BuildContext context, Future<void> Function() action) async {
+  final state = context.read<AppState>();
+  final messenger = ScaffoldMessenger.of(context);
+  await action();
+  if (!messenger.mounted) return;
+  messenger
+    ..removeCurrentSnackBar()
+    ..showSnackBar(SnackBar(
+      content: Text(state.lastError ?? state.statusText),
+      duration: const Duration(seconds: 3),
+    ));
+}
+
+/// 固定尺寸，避免进入忙碌状态时按钮跳动。
+class BusyIndicator extends StatelessWidget {
+  const BusyIndicator({super.key});
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.square(
+    dimension: 16,
+    child: CircularProgressIndicator(strokeWidth: 2),
+  );
+}
+
 
 /// 轻量分段控件。
 ///
@@ -455,9 +484,7 @@ class EmptyHint extends StatelessWidget {
 
 /// 带忙碌指示的主操作按钮。
 ///
-/// 忙碌时不用 `onPressed: null` 把按钮变灰，而是保留填充色并换成转圈 + 文案：
-/// 灰掉的按钮和「程序没反应」在视觉上难以区分，正是这一条导致用户
-/// 误判「点了没反应」。
+/// 忙碌时同时禁用点击并立即绘制转圈和文案，避免过渡动画被同步处理阻塞。
 class BusyFilledButton extends StatelessWidget {
   const BusyFilledButton({
     super.key,
@@ -476,24 +503,14 @@ class BusyFilledButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final enabled = onPressed != null;
     return FilledButton(
-      onPressed: enabled ? onPressed : null,
-      child: AnimatedSwitcher(
-        duration: AppTokens.normal,
-        child: busy
+      onPressed: busy ? null : onPressed,
+      child: busy
             ? Row(
                 key: const ValueKey('busy'),
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      valueColor: AlwaysStoppedAnimation(Colors.white),
-                    ),
-                  ),
+                  const BusyIndicator(),
                   const SizedBox(width: 8),
                   Text(busyLabel),
                 ],
@@ -509,7 +526,6 @@ class BusyFilledButton extends StatelessWidget {
                   Text(label),
                 ],
               ),
-      ),
     );
   }
 }

@@ -45,7 +45,7 @@ class JobList extends StatelessWidget {
                   selected: job.id == state.selectedJobId,
                   onTap: () => state.selectJob(job.id),
                   onRemove: () => state.removeJob(job.id),
-                  onExport: () => state.exportOne(job),
+                  onExport: () => runWithNotice(context, () => state.exportOne(job)),
                 );
               },
             ),
@@ -61,7 +61,7 @@ class JobList extends StatelessWidget {
                 ),
                 const Spacer(),
                 TextButton(
-                  onPressed: state.processing ? null : state.clearJobs,
+                  onPressed: state.busy ? null : state.clearJobs,
                   style: TextButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     minimumSize: Size.zero,

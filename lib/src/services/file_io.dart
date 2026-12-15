@@ -96,3 +96,6 @@ String mimeTypeOf(String filename) {
       return 'application/octet-stream';
   }
 }
+
+/// Web 专用，原生应用不显示刷新入口。
+Future<void> reloadWebApp() => impl.reloadWebApp();

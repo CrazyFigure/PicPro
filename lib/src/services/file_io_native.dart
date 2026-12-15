@@ -83,3 +83,5 @@ Future<Uint8List?> readFileBytes(String path) async {
 bool get canReloadFromDisk => true;
 
 bool get isWebPlatform => false;
+
+Future<void> reloadWebApp() async => throw UnsupportedError('仅网页支持刷新');

@@ -14,21 +14,10 @@ import 'widgets.dart';
 /// 预览面板。
 ///
 /// 「效果」调参时显示降采样预览，处理成功后显示导出的成品。
-/// 「构图」则在**原图**上叠加可取景的裁剪框，因为成品已经是裁好的，
+/// 「预设」则在**原图**上叠加可取景的裁剪框，因为成品已经是裁好的，
 /// 在上面画框没有意义。
-class PreviewPane extends StatefulWidget {
+class PreviewPane extends StatelessWidget {
   const PreviewPane({super.key});
-
-  @override
-  State<PreviewPane> createState() => _PreviewPaneState();
-}
-
-class _PreviewPaneState extends State<PreviewPane> {
-  /// 0 = 效果，1 = 原图，2 = 构图
-  int _tab = 0;
-
-  /// 上一帧「是否处于裁剪模式」，用于识别裁剪刚被打开的时刻
-  bool _wasCropping = false;
 
   @override
   Widget build(BuildContext context) {
@@ -53,14 +42,7 @@ class _PreviewPaneState extends State<PreviewPane> {
     }
 
     final cropping = state.settings.cropMode != CropMode.none && job.info != null;
-    if (cropping && !_wasCropping) {
-      // 裁剪刚打开时自动切到「构图」。
-      // 直接在 build 里改字段而不调用 setState：此刻 _tab 还没被用于渲染，
-      // 赋值后同帧生效，可以避免「先闪一下效果图再跳到构图层」。
-      _tab = 2;
-    }
-    _wasCropping = cropping;
-    if (!cropping && _tab == 2) _tab = 0;
+    final view = state.view;
 
     return Panel(
       padding: const EdgeInsets.all(10),
@@ -71,12 +53,12 @@ class _PreviewPaneState extends State<PreviewPane> {
           Row(
             children: [
               AppSegmented(
-                options: cropping ? const ['效果', '原图', '构图'] : const ['效果', '原图'],
-                index: _tab,
-                onChanged: (i) => setState(() => _tab = i),
+                options: const ['原图', '预设', '效果'],
+                index: view.index,
+                onChanged: (i) => state.showView(PreviewView.values[i]),
               ),
               const Spacer(),
-              if (job.previewLoading && _tab == 0)
+              if (job.previewLoading && view == PreviewView.effect)
                 const Padding(
                   padding: EdgeInsets.only(right: 8),
                   child: SizedBox(
@@ -85,12 +67,12 @@ class _PreviewPaneState extends State<PreviewPane> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                 ),
-              if (_tab != 2) _PreviewTag(job: job, showOriginal: _tab == 1),
+              if (view == PreviewView.effect) _PreviewTag(job: job),
             ],
           ),
           const SizedBox(height: 8),
           Expanded(child: _buildBody(state, job, cropping)),
-          if (_tab == 0) ...[
+          if (view == PreviewView.effect) ...[
             const SizedBox(height: 8),
             _MetaRow(job: job),
           ],
@@ -113,20 +95,37 @@ class _PreviewPaneState extends State<PreviewPane> {
               ],
             ),
           ],
-          if (job.result != null) _ResultNotes(job: job),
+          if (view == PreviewView.effect && job.result != null)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.14),
+              child: SingleChildScrollView(child: _ResultNotes(job: job)),
+            ),
         ],
       ),
     );
   }
 
   Widget _buildBody(AppState state, ImageJob job, bool cropping) {
-    // 「构图」与「原图」都要全分辨率像素，因此都走按需载入。
+    // 「预设」与「原图」都要全分辨率像素，因此都走按需载入。
     // 原生端导入后原始字节已释放，直接用 job.bytes 会拿不到东西。
-    if (_tab == 1 || (_tab == 2 && cropping)) {
+    if (state.view == PreviewView.preset && !cropping) {
+      return Center(
+        child: job.info == null
+            ? const Text('无法读取图片尺寸')
+            : FilledButton.tonal(
+                onPressed: () => state.toggleCrop(true),
+                child: const Text('开启证件照规格'),
+              ),
+      );
+    }
+    // 关闭最后一项处理时，效果与原图一致。
+    final original = state.view == PreviewView.original ||
+        (state.view == PreviewView.effect && !state.settings.isEffective);
+    if (original || state.view == PreviewView.preset) {
       return SourceBytesBuilder(
         job: job,
         builder: (context, source) {
-          if (_tab == 1) return _imageBox(source, original: true, job: job);
+          if (original) return _imageBox(source, original: true, job: job);
           return _buildCrop(state, job, source);
         },
       );
@@ -136,7 +135,7 @@ class _PreviewPaneState extends State<PreviewPane> {
     return _imageBox(job.previewBytes, original: false, job: job);
   }
 
-  /// 构图视图：在**原图**上叠加可取景的裁剪框。
+  /// 预设视图：在**原图**上叠加可取景的裁剪框。
   ///
   /// 必须在原图上画框——成品已经是裁好的，在上面画框没有意义。
   Widget _buildCrop(AppState state, ImageJob job, Uint8List source) {
@@ -211,7 +210,7 @@ class _PreviewPaneState extends State<PreviewPane> {
   }
 }
 
-/// 构图缺少必要参数时的占位提示。
+/// 预设缺少必要参数时的占位提示。
 class _CropHint extends StatelessWidget {
   const _CropHint({required this.text});
 
@@ -248,16 +247,14 @@ class _CropHint extends StatelessWidget {
 
 /// 右上角的来源标记：让用户一眼知道当前看的是成品、原图还是内部预览。
 class _PreviewTag extends StatelessWidget {
-  const _PreviewTag({required this.job, required this.showOriginal});
+  const _PreviewTag({required this.job});
 
   final ImageJob job;
-  final bool showOriginal;
+
 
   @override
   Widget build(BuildContext context) {
-    final (label, color) = showOriginal
-        ? ('原图', AppTokens.textSecondary)
-        : job.previewBytes == null
+    final (label, color) = job.previewBytes == null
             ? ('未处理', AppTokens.textTertiary)
             : (job.status == JobStatus.done ? '成品' : '快速预览', AppTokens.primary);
     return StatusChip(label: label, color: color);

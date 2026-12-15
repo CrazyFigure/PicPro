@@ -18,6 +18,9 @@
 
   <link rel="icon" type="image/png" href="favicon.png"/>
 
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 与 Flutter 并行下载内核，仍由 FRB 执行唯一一次初始化。 -->
+  <link rel="preload" href="pkg/picpro_core_bg.wasm" as="fetch" crossorigin>
   <title>PicPro</title>
   <link rel="manifest" href="manifest.json">
 </head>
@@ -30,6 +33,29 @@
     若在此处再写一个 <script src="pkg/picpro_core.js">，脚本会被执行两次，
     第二次因 `wasm_bindgen` 已声明而抛 SyntaxError，导致 Rust 内核无法初始化。
   -->
+  <style>
+    #startup { position:fixed; inset:0; display:grid; place-content:center; gap:16px;
+      text-align:center; background:#f2f4f7; color:#1b1f24; font:14px system-ui; }
+    #startup progress { accent-color:#2f6feb; }
+  </style>
+  <div id="startup" role="status">
+    <strong>PicPro</strong><progress></progress>
+    <span>正在加载图片工具</span>
+  </div>
+  <script>
+    const startup = document.getElementById('startup');
+    const slow = setTimeout(() => {
+      startup.querySelector('span').textContent = '加载较慢，请检查网络';
+      const retry = document.createElement('button');
+      retry.textContent = '重新加载';
+      retry.onclick = () => location.reload();
+      startup.append(retry);
+    }, 15000);
+    window.addEventListener('flutter-first-frame', () => {
+      clearTimeout(slow);
+      startup.remove();
+    }, { once: true });
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

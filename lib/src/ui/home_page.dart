@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 
 import '../app.dart';
@@ -21,8 +22,37 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  /// 窄屏下的当前页签：0 图片 1 预览 2 参数
-  int _narrowTab = 0;
+  double? _listWidth;
+  bool _hovering = false;
+  bool _dragging = false;
+  bool _refreshing = false;
+  final _version = PackageInfo.fromPlatform().then((p) => 'v${p.version}').catchError((_) => '');
+
+  /// 页面重载会清空内存中的任务，先让用户确认。
+  Future<void> _refresh(AppState state) async {
+    if (state.hasJobs) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('强制刷新'),
+          content: const Text('刷新会清空当前图片和未导出的结果，确定继续吗？'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('刷新')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() => _refreshing = true);
+    try {
+      await reloadWebApp();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _refreshing = false);
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('刷新失败，请检查网络后重试')));
+    }
+  }
 
   static const double _wideBreakpoint = 1000;
 
@@ -30,30 +60,65 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
 
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    final locked = state.busy || _refreshing;
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 14,
         title: Row(
           children: [
-            const _BrandMark(),
-            const SizedBox(width: 10),
-            const Text('PicPro', style: TextStyle(fontWeight: FontWeight.w600)),
-            const SizedBox(width: 10),
+            if (!compact) const _BrandMark(),
+            if (!compact) const SizedBox(width: 10),
             Flexible(
-              child: Text(
-                '批量压缩 · 换背景 · 转格式 · 证件照裁剪',
-                style: Theme.of(context).textTheme.bodySmall,
-                overflow: TextOverflow.ellipsis,
+              flex: compact ? 1 : 0,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('PicPro', style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(width: 10),
+                    FutureBuilder<String>(
+                      future: _version,
+                      builder: (_, snapshot) => Text(
+                        snapshot.data ?? '',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        maxLines: 1,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
+            if (!compact) const SizedBox(width: 10),
+            if (!compact)
+              Flexible(
+                child: Text(
+                  '批量压缩 · 换背景 · 转格式 · 证件照裁剪',
+                  style: Theme.of(context).textTheme.bodySmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
           ],
         ),
         actions: [
-          if (canChooseOutputDirectory)
+          if (isWebPlatform)
+            IconButton(
+              tooltip: '强制刷新，重新下载程序文件',
+              onPressed: locked ? null : () => _refresh(state),
+              icon: _refreshing ? const BusyIndicator() : const Icon(Icons.refresh),
+            ),
+          if (canChooseOutputDirectory && compact)
+            IconButton(
+              tooltip: '输出目录',
+              onPressed: locked ? null : state.chooseOutputDir,
+              icon: const Icon(Icons.folder_outlined),
+            ),
+          if (canChooseOutputDirectory && !compact)
             Padding(
               padding: const EdgeInsets.only(right: 6),
               child: OutlinedButton.icon(
-                onPressed: state.chooseOutputDir,
+                onPressed: locked ? null : state.chooseOutputDir,
                 icon: const Icon(Icons.folder_outlined, size: 16),
                 label: Text(
                   state.outputDirectory == null ? '输出目录' : '已选目录',
@@ -65,57 +130,97 @@ class _HomePageState extends State<HomePage> {
             padding: const EdgeInsets.only(right: 12),
             child: FilledButton.tonalIcon(
               style: appTonalButtonStyle(),
-              onPressed: state.processing ? null : state.importFiles,
+              onPressed: locked ? null : state.importFiles,
               icon: const Icon(Icons.add_photo_alternate_outlined, size: 16),
               label: const Text('导入图片', style: TextStyle(fontSize: 12.5)),
             ),
           ),
         ],
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(1),
-          child: Divider(height: 1),
-        ),
+        bottom: const PreferredSize(preferredSize: Size.fromHeight(1), child: Divider(height: 1)),
       ),
-      body: Column(
-        children: [
-          if (state.lastError != null)
-            _ErrorBar(
-              text: state.lastError!,
-              onDismiss: state.clearLastError,
-            ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final wide = constraints.maxWidth >= _wideBreakpoint;
-                return wide ? _wideLayout() : _narrowLayout();
-              },
-            ),
+      // 让 Scaffold 把结果提示排在操作栏上方，处理完可直接点导出。
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: AbsorbPointer(absorbing: locked, child: const _ActionBar()),
+      ),
+      body: SafeArea(
+        bottom: false,
+        child: AbsorbPointer(
+          absorbing: locked,
+          child: Column(
+            children: [
+              if (state.lastError != null)
+                _ErrorBar(text: state.lastError!, onDismiss: state.clearLastError),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final wide = constraints.maxWidth >= _wideBreakpoint;
+                    return wide ? _wideLayout(constraints.maxWidth) : _narrowLayout(state);
+                  },
+                ),
+              ),
+            ],
           ),
-          const _ActionBar(),
-        ],
+        ),
       ),
     );
   }
 
   /// 宽屏三栏布局。
-  Widget _wideLayout() {
-    return const Padding(
-      padding: EdgeInsets.fromLTRB(12, 10, 12, 0),
+  Widget _wideLayout(double width) {
+    // 扣除固定参数栏、边距和两条间隔，给预览至少留 360 像素。
+    final available = width - 336 - 48;
+    double limit(double value) => value.clamp(220.0, available - 360);
+    final left = limit(_listWidth ?? available * 30 / 72);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(flex: 30, child: JobList()),
-          SizedBox(width: 12),
-          Expanded(flex: 42, child: PreviewPane()),
-          SizedBox(width: 12),
-          SizedBox(width: 336, child: ParamPanel()),
+          SizedBox(width: left, child: const JobList()),
+          MouseRegion(
+            cursor: SystemMouseCursors.resizeColumn,
+            onEnter: (_) => setState(() => _hovering = true),
+            onExit: (_) => setState(() => _hovering = false),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragStart: (_) => setState(() {
+                _dragging = true;
+                _listWidth = left;
+              }),
+              onHorizontalDragUpdate: (d) =>
+                  setState(() => _listWidth = limit(_listWidth! + d.delta.dx)),
+              onHorizontalDragEnd: (_) => setState(() => _dragging = false),
+              onHorizontalDragCancel: () => setState(() => _dragging = false),
+              child: SizedBox(
+                width: 12,
+                child: Center(
+                  child: Container(
+                    width: 4,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(2),
+                      color: _dragging
+                          ? AppTokens.primaryPressed
+                          : _hovering
+                          ? AppTokens.primaryHover
+                          : AppTokens.borderStrong,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const Expanded(child: PreviewPane()),
+          const SizedBox(width: 12),
+          const SizedBox(width: 336, child: ParamPanel()),
         ],
       ),
     );
   }
 
   /// 窄屏：页签切换，避免三栏互相挤压。
-  Widget _narrowLayout() {
+  Widget _narrowLayout(AppState state) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
       child: Column(
@@ -125,16 +230,16 @@ class _HomePageState extends State<HomePage> {
               Expanded(
                 child: AppSegmented(
                   options: const ['图片', '预览', '参数'],
-                  index: _narrowTab,
+                  index: state.narrowTab,
                   compact: false,
-                  onChanged: (v) => setState(() => _narrowTab = v),
+                  onChanged: state.showTab,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 10),
           Expanded(
-            child: switch (_narrowTab) {
+            child: switch (state.narrowTab) {
               0 => const JobList(),
               1 => const PreviewPane(),
               _ => const ParamPanel(),
@@ -184,9 +289,7 @@ class _ErrorBar extends StatelessWidget {
       width: double.infinity,
       decoration: BoxDecoration(
         color: AppTokens.danger.withValues(alpha: 0.07),
-        border: Border(
-          bottom: BorderSide(color: AppTokens.danger.withValues(alpha: 0.2)),
-        ),
+        border: Border(bottom: BorderSide(color: AppTokens.danger.withValues(alpha: 0.2))),
       ),
       padding: const EdgeInsets.fromLTRB(14, 8, 6, 8),
       child: Row(
@@ -230,27 +333,52 @@ class _ActionBar extends StatelessWidget {
         border: Border(top: BorderSide(color: AppTokens.border)),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-      child: Row(
+      child: Flex(
+        direction: MediaQuery.sizeOf(context).width < 540 ? Axis.vertical : Axis.horizontal,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(child: _StatusArea(state: state, theme: theme)),
-          const SizedBox(width: 12),
-          OutlinedButton.icon(
-            onPressed: (!state.hasJobs || state.processing || done == 0)
-                ? null
-                : state.exportAll,
-            icon: const Icon(Icons.download_outlined, size: 16),
-            label: Text(
-              done == 0 ? '导出' : '导出 $done 张',
-              style: const TextStyle(fontSize: 12.5),
+          if (MediaQuery.sizeOf(context).width < 540)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: _StatusArea(state: state, theme: theme),
+            )
+          else
+            Expanded(
+              child: _StatusArea(state: state, theme: theme),
             ),
-          ),
-          const SizedBox(width: 8),
-          BusyFilledButton(
-            label: '开始处理',
-            busyLabel: state.progressLabel,
-            busy: state.processing,
-            icon: Icons.play_arrow_rounded,
-            onPressed: state.canProcess ? state.processAll : null,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: (state.busy || done == 0)
+                      ? null
+                      : () => runWithNotice(context, state.exportAll),
+                  icon: state.exporting
+                      ? const BusyIndicator()
+                      : const Icon(Icons.download_outlined, size: 16),
+                  label: Text(
+                    state.exporting
+                        ? '导出中'
+                        : done == 0
+                        ? '导出'
+                        : '导出 $done 张',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                BusyFilledButton(
+                  label: '开始处理',
+                  busyLabel: state.progressLabel,
+                  busy: state.processing,
+                  icon: Icons.play_arrow_rounded,
+                  onPressed: state.canProcess
+                      ? () => runWithNotice(context, state.processAll)
+                      : null,
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -270,13 +398,15 @@ class _StatusArea extends StatelessWidget {
     if (state.processing) {
       return Row(
         children: [
-          SizedBox(
-            width: 140,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(3),
-              child: LinearProgressIndicator(
-                // 进度为 0 时用不确定态，避免长时间停在 0% 看起来像卡死
-                value: state.progress == 0 ? null : state.progress,
+          Flexible(
+            child: SizedBox(
+              width: 140,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(3),
+                child: LinearProgressIndicator(
+                  // 进度为 0 时用不确定态，避免长时间停在 0% 看起来像卡死
+                  value: state.progress == 0 ? null : state.progress,
+                ),
               ),
             ),
           ),
@@ -300,11 +430,7 @@ class _StatusArea extends StatelessWidget {
         _StatusDot(text: text, hasJobs: state.hasJobs, done: state.completedJobs.length),
         const SizedBox(width: 8),
         Flexible(
-          child: Text(
-            text,
-            style: theme.textTheme.bodySmall,
-            overflow: TextOverflow.ellipsis,
-          ),
+          child: Text(text, style: theme.textTheme.bodySmall, overflow: TextOverflow.ellipsis),
         ),
       ],
     );
@@ -324,10 +450,10 @@ class _StatusDot extends StatelessWidget {
     final color = !hasJobs
         ? AppTokens.textTertiary
         : text.contains('失败')
-            ? AppTokens.danger
-            : done > 0
-                ? AppTokens.success
-                : AppTokens.warning;
+        ? AppTokens.danger
+        : done > 0
+        ? AppTokens.success
+        : AppTokens.warning;
     return Container(
       width: 7,
       height: 7,

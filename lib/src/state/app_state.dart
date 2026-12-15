@@ -11,6 +11,9 @@ import '../rust/api/image_api.dart';
 import '../services/file_io.dart';
 import '../settings.dart';
 
+/// 页签跟随用户操作，窄屏切页重建预览时保持选择。
+enum PreviewView { original, preset, effect }
+
 /// 应用唯一状态源。
 ///
 /// 设计要点：
@@ -39,6 +42,22 @@ class AppState extends ChangeNotifier {
 
   /// 是否正在批量处理
   bool processing = false;
+
+  /// 处理和导出互斥，避免写出期间结果被重置。
+  bool exporting = false;
+  bool get busy => processing || exporting;
+  PreviewView view = PreviewView.original;
+  int narrowTab = 0;
+
+  void showTab(int index) {
+    narrowTab = index;
+    notifyListeners();
+  }
+
+  void showView(PreviewView value) {
+    view = value;
+    notifyListeners();
+  }
 
   /// 批量处理进度 0~1
   double progress = 0;
@@ -105,7 +124,7 @@ class AppState extends ChangeNotifier {
   ///
   /// 单独抽成 getter 而不是在界面里写布尔表达式：处理状态一旦异常残留，
   /// 用户会彻底失去重新处理的能力，因此这个判断必须只有一处定义、便于审查。
-  bool get canProcess => hasJobs && !processing;
+  bool get canProcess => hasJobs && !busy;
 
   /// 处理中的进度文案，如「处理中 3/10」。
   String get progressLabel =>
@@ -154,6 +173,7 @@ class AppState extends ChangeNotifier {
       final picked = await pickImageFiles();
       if (picked.isEmpty) return;
 
+      final first = jobs.length;
       var added = 0;
       for (final f in picked) {
         final bytes = await f.readAsBytes();
@@ -171,8 +191,7 @@ class AppState extends ChangeNotifier {
         added++;
       }
       statusText = '已导入 $added 张图片';
-      syncCropBox();
-      schedulePreview();
+      _showImport(jobs[first]);
     } catch (e) {
       lastError = '导入失败：${_readableError(e)}';
     }
@@ -192,9 +211,17 @@ class AppState extends ChangeNotifier {
       bytes,
     );
     statusText = '已导入 1 张图片';
+    _showImport(jobs.last);
+    notifyListeners();
+  }
+
+  /// 追加导入也定位到本批首张，始终先看原图。
+  void _showImport(ImageJob job) {
+    selectedJobId = job.id;
+    view = PreviewView.original;
+    narrowTab = 1;
     syncCropBox();
     schedulePreview();
-    notifyListeners();
   }
 
   /// 登记一项：探测基础信息 + 生成列表缩略图，随后在原生端释放原始字节。
@@ -260,7 +287,11 @@ class AppState extends ChangeNotifier {
   }
 
   void selectJob(String id) {
-    if (selectedJobId == id) return;
+    narrowTab = 1;
+    if (selectedJobId == id) {
+      notifyListeners();
+      return;
+    }
     selectedJobId = id;
     // 换图后取景框比例可能与当前规格不一致，需要同步一次
     syncCropBox();
@@ -295,37 +326,53 @@ class AppState extends ChangeNotifier {
   }
 
   /// 设置变更 + 立即刷新预览（供界面滑杆等高频操作调用）。
-  void settingsChanged() {
+  void settingsChanged({bool framing = false}) {
+    view = framing && settings.cropMode != CropMode.none
+        ? PreviewView.preset
+        : PreviewView.effect;
     markResultsStale();
     syncCropBox();
     schedulePreview();
   }
+
+  CropMode _lastCropMode = CropMode.preset;
+
+  void toggleCrop(bool enabled) =>
+      cropModeChanged(enabled ? _lastCropMode : CropMode.none);
 
   /// 切换证件照规格 / 裁剪模式。
   ///
   /// 单独收口是因为这两处会让**取景框比例**失效：先同步比例再刷新，
   /// 否则界面上的框与内核实际裁剪的区域会短暂不一致。
   void cropModeChanged(CropMode mode) {
+    // 首次开启直接给出一寸取景框，重新开启保留用户选择。
+    if (mode == CropMode.preset && settings.presetId == null) {
+      settings.presetId = presets.any((p) => p.id == 'size_1cun')
+          ? 'size_1cun'
+          : presets.firstOrNull?.id;
+    }
+    if (mode != CropMode.none) _lastCropMode = mode;
     settings.cropMode = mode;
-    settingsChanged();
+    settingsChanged(framing: true);
   }
 
   /// 选择证件照规格预设。
   void selectPreset(String? presetId) {
     settings.cropMode = presetId == null ? CropMode.none : CropMode.preset;
     settings.presetId = presetId;
-    settingsChanged();
+    settingsChanged(framing: true);
   }
 
   /// 设置自定义输出像素。
   void setCustomSize({int? width, int? height}) {
     if (width != null && width > 0) settings.customWidth = width;
     if (height != null && height > 0) settings.customHeight = height;
-    settingsChanged();
+    settingsChanged(framing: true);
   }
 
   /// 选择标准底色。
   void selectBackgroundColor(int red, int green, int blue) {
+    settings.backgroundEnabled = true;
     settings.backgroundColor =
         Color.fromARGB(255, red.clamp(0, 255), green.clamp(0, 255), blue.clamp(0, 255));
     settingsChanged();
@@ -370,7 +417,7 @@ class AppState extends ChangeNotifier {
   /// 恢复默认取景：重新取「能放下的最大居中框」。
   void resetCropBox() {
     syncCropBox(refit: true);
-    settingsChanged();
+    settingsChanged(framing: true);
   }
 
   /// 更新选中图片的取景框。
@@ -385,7 +432,7 @@ class AppState extends ChangeNotifier {
       schedulePreview();
       notifyListeners();
     } else {
-      settingsChanged();
+      settingsChanged(framing: true);
     }
   }
 
@@ -395,7 +442,7 @@ class AppState extends ChangeNotifier {
   /// [updateCropBox] 写入了最新值，若在这里再传一个调用方在 build 期捕获的框，
   /// 就会把用户最后一次调整覆盖回旧值——表现是「松手后框自己跳回原处」，
   /// 这是必须从源头避免的一类竞态，因此把接口设计成拿不到旧值。
-  void commitCropBox() => settingsChanged();
+  void commitCropBox() => settingsChanged(framing: true);
 
   // ---------------------------------------------------------------- 预览
 
@@ -482,9 +529,9 @@ class AppState extends ChangeNotifier {
   /// 主操作按钮会被永久禁用，用户就再也处理不了任何图片。
   /// 因此所有可能抛异常的准备工作（含参数转换）都必须落在 try 之内。
   Future<void> processAll() async {
-    if (processing || jobs.isEmpty) return;
+    if (!canProcess) return;
     if (!settings.isEffective) {
-      lastError = '请先选择至少一项处理方式（裁剪、换背景或限制体积）';
+      lastError = '请先设置证件照规格、背景底色、输出格式或体积与尺寸';
       notifyListeners();
       return;
     }
@@ -499,6 +546,8 @@ class AppState extends ChangeNotifier {
     // 因此从置位那一刻起的所有步骤（含列表复制、参数转换）都必须受 finally 保护。
     try {
       processing = true;
+      view = PreviewView.effect;
+      narrowTab = 1;
       // 使等待帧或读盘中的快速预览失效，避免它晚于成品返回并覆盖效果页。
       _previewToken++;
       progress = 0;
@@ -512,6 +561,10 @@ class AppState extends ChangeNotifier {
         j.error = null;
       }
       notifyListeners();
+
+      // 同步内核会占用主线程，先让忙碌态完整绘制。
+      await SchedulerBinding.instance.endOfFrame;
+      await Future<void>.delayed(Duration.zero);
 
       // 裁剪框是每张图各自的，因此参数需要逐张构造，不能整批共用一个
       final presetW = presetWidthPx;
@@ -613,8 +666,30 @@ class AppState extends ChangeNotifier {
   ///
   /// 逐项独立保存：单项失败不影响其余项，最后汇总成功与失败数量，
   /// 避免一个文件名非法就导致整批导出失败。
-  Future<void> exportAll() async {
-    final done = completedJobs;
+  Future<void> exportAll() => _export(completedJobs);
+
+  Future<void> exportOne(ImageJob job) =>
+      _export(job.outputBytes == null ? [] : [job]);
+
+  /// 从选择目录开始加锁，取消和异常也必须恢复操作。
+  Future<void> _export(List<ImageJob> done) async {
+    if (busy) return;
+    try {
+      exporting = true;
+      lastError = null;
+      notifyListeners();
+      await SchedulerBinding.instance.endOfFrame;
+      await Future<void>.delayed(Duration.zero);
+      await _saveResults(done);
+    } catch (e) {
+      lastError = '导出失败：${_readableError(e)}';
+    } finally {
+      exporting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _saveResults(List<ImageJob> done) async {
     if (done.isEmpty) {
       lastError = '还没有可导出的处理结果';
       notifyListeners();
@@ -648,32 +723,13 @@ class AppState extends ChangeNotifier {
       }
     }
 
-    if (failures.isEmpty) {
-      statusText = '已导出 $ok 张';
-      lastError = null;
-    } else {
-      statusText = '已导出 $ok 张，失败 ${failures.length} 张';
+    // 浏览器只能确认下载请求已发出，无法获知最终保存结果。
+    final action = isWebPlatform ? '已发起下载' : '已导出';
+    statusText = '$action $ok 张';
+    if (failures.isNotEmpty) {
+      statusText += '，失败 ${failures.length} 张';
       lastError = failures.take(3).join('\n');
     }
-    notifyListeners();
-  }
-
-  /// 导出单项。
-  Future<void> exportOne(ImageJob job) async {
-    if (job.outputBytes == null) return;
-    try {
-      await saveOutputBytes(
-        bytes: job.outputBytes!,
-        filename: job.outputName ?? '${job.name}.out',
-        mimeType: mimeTypeOf(job.outputName ?? job.name),
-        directory: outputDirectory,
-      );
-      statusText = '已导出 ${job.outputName}';
-      lastError = null;
-    } catch (e) {
-      lastError = '导出失败：${_readableError(e)}';
-    }
-    notifyListeners();
   }
 
   @override

@@ -107,12 +107,16 @@ const List<String> _cjkFallback = <String>[
   'Roboto',
 ];
 
+/// 对应 pubspec 中打包的界面字体，原生端继续沿用系统字体。
+const String? webUiFont = kIsWeb ? 'Roboto' : null;
+
 /// 按平台挑选首选字体族。
 ///
-/// Android 与 Web 返回 null：Android 系统默认字体本就完整覆盖中文，
+/// Android 返回 null：Android 系统默认字体本就完整覆盖中文，
 /// 强行指定一个可能不存在的字体族反而会触发额外的字体回退；
-/// Web 端由浏览器/CSS 字体栈决定，交由引擎处理更合适。
+/// Web 端使用打包的界面字形，避免首屏等待外部字体。
 String? _primaryFontFamily() {
+  if (kIsWeb) return webUiFont;
   switch (defaultTargetPlatform) {
     case TargetPlatform.windows:
       return 'Microsoft YaHei UI';
@@ -167,6 +171,7 @@ ThemeData buildAppTheme() {
       bodySmall: TextStyle(fontSize: 11.5, color: AppTokens.textSecondary, height: 1.45),
       labelLarge: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
     ),
+    // 按钮的独立文字样式会覆盖主题字体，Web 需显式指定本地字族。
     // ---------------- 按钮：显式区分 Hover / Pressed ----------------
     filledButtonTheme: FilledButtonThemeData(
       style: ButtonStyle(
@@ -174,7 +179,7 @@ ThemeData buildAppTheme() {
           EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         ),
         textStyle: const WidgetStatePropertyAll(
-          TextStyle(fontSize: 13, fontWeight: FontWeight.w600, letterSpacing: 0.1),
+          TextStyle(fontFamily: webUiFont, fontSize: 13, fontWeight: FontWeight.w600, letterSpacing: 0.1),
         ),
         shape: WidgetStatePropertyAll(RoundedRectangleBorder(borderRadius: radius)),
         backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -203,7 +208,7 @@ ThemeData buildAppTheme() {
           EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         ),
         textStyle: const WidgetStatePropertyAll(
-          TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+          TextStyle(fontFamily: webUiFont, fontSize: 13, fontWeight: FontWeight.w500),
         ),
         shape: WidgetStatePropertyAll(RoundedRectangleBorder(borderRadius: radius)),
         side: WidgetStateProperty.resolveWith((states) {
@@ -240,7 +245,7 @@ ThemeData buildAppTheme() {
           EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         ),
         textStyle: const WidgetStatePropertyAll(
-          TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+          TextStyle(fontFamily: webUiFont, fontSize: 13, fontWeight: FontWeight.w500),
         ),
         shape: WidgetStatePropertyAll(RoundedRectangleBorder(borderRadius: radius)),
         backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -374,9 +379,9 @@ ThemeData buildAppTheme() {
         color: AppTokens.textPrimary,
         borderRadius: BorderRadius.circular(6),
       ),
-      textStyle: const TextStyle(fontSize: 11.5, color: Colors.white),
+      textStyle: const TextStyle(fontFamily: webUiFont, fontSize: 11.5, color: Colors.white),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      waitDuration: const Duration(milliseconds: 400),
+      waitDuration: const Duration(milliseconds: 100),
     ),
     dividerTheme: const DividerThemeData(
       color: AppTokens.border,
@@ -412,7 +417,7 @@ ThemeData buildAppTheme() {
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: AppTokens.textPrimary,
-      contentTextStyle: const TextStyle(fontSize: 13, color: Colors.white),
+      contentTextStyle: const TextStyle(fontFamily: webUiFont, fontSize: 13, color: Colors.white),
       behavior: SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(AppTokens.radiusSmall)),
     ),
@@ -429,7 +434,7 @@ ButtonStyle appTonalButtonStyle() => ButtonStyle(
         EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       ),
       textStyle: const WidgetStatePropertyAll(
-        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0.1),
+        TextStyle(fontFamily: webUiFont, fontSize: 12.5, fontWeight: FontWeight.w600, letterSpacing: 0.1),
       ),
       shape: WidgetStatePropertyAll(
         RoundedRectangleBorder(borderRadius: BorderRadius.circular(AppTokens.radiusSmall)),

@@ -359,8 +359,10 @@ class _OverlayHint extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.all(8),
       child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Container(
+          // 小屏优先保证重置按钮可点，取景尺寸按剩余空间缩放。
+          Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
             decoration: BoxDecoration(
               color: AppTokens.textPrimary.withValues(alpha: 0.78),
@@ -370,8 +372,7 @@ class _OverlayHint extends StatelessWidget {
               '取景 $cropWidth×$cropHeight px → 输出 $outputWidth×$outputHeight px',
               style: const TextStyle(fontSize: 11.5, color: Colors.white),
             ),
-          ),
-          const Spacer(),
+          ))),
           Tooltip(
             message: '恢复默认取景',
             child: TextButton.icon(
